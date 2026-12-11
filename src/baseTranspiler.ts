@@ -46,10 +46,17 @@ const PRINT_BY_KIND = new Map<SyntaxKind, string>([
     [SyntaxKind.ArrayBindingPattern, "printArrayBindingPattern"], [SyntaxKind.Constructor, "printConstructorDeclaration"],
     [SyntaxKind.PropertyDeclaration, "printPropertyDeclaration"], [SyntaxKind.SpreadElement, "printSpreadElement"], [SyntaxKind.NullKeyword, "printNullKeyword"],
     [SyntaxKind.ContinueStatement, "printContinueStatement"], [SyntaxKind.DeleteExpression, "printDeleteExpression"],
+    [SyntaxKind.TemplateExpression, "printTemplateExpression"], [SyntaxKind.ForOfStatement, "printForOfStatement"],
+    [SyntaxKind.ForInStatement, "printForInStatement"], [SyntaxKind.SwitchStatement, "printSwitchStatement"],
+    [SyntaxKind.EnumDeclaration, "printEnumDeclaration"], [SyntaxKind.TypeOfExpression, "printTypeOfExpression"],
+    [SyntaxKind.NonNullExpression, "printNonNullExpression"], [SyntaxKind.RegularExpressionLiteral, "printRegularExpressionLiteral"],
+    [SyntaxKind.TypeAssertionExpression, "printAsExpression"], [SyntaxKind.SatisfiesExpression, "printAsExpression"],
+    [SyntaxKind.VoidExpression, "printVoidExpression"], [SyntaxKind.InterfaceDeclaration, "printInterfaceDeclaration"],
+    [SyntaxKind.TypeAliasDeclaration, "printTypeAliasDeclaration"], [SyntaxKind.ModuleDeclaration, "printModuleDeclaration"], [SyntaxKind.MetaProperty, "printMetaProperty"],
 ]);
 // node kind -> printer method called as (node)
 const PRINT_NODE_ONLY_BY_KIND = new Map<SyntaxKind, string>([
-    [SyntaxKind.StringLiteral, "printStringLiteral"], [SyntaxKind.NumericLiteral, "printNumericLiteral"], [SyntaxKind.Identifier, "printIdentifier"],
+    [SyntaxKind.StringLiteral, "printStringLiteral"], [SyntaxKind.NoSubstitutionTemplateLiteral, "printStringLiteral"], [SyntaxKind.NumericLiteral, "printNumericLiteral"], [SyntaxKind.Identifier, "printIdentifier"],
     [SyntaxKind.TrueKeyword, "printBooleanLiteral"], [SyntaxKind.FalseKeyword, "printBooleanLiteral"], [SyntaxKind.Parameter, "printParameter"],
 ]);
 
@@ -781,6 +788,9 @@ class BaseTranspiler {
     }
 
     printFunctionBody(node, identation) {
+        if (!node.body) {
+            return "";
+        }
         return this.printBlock(node.body, identation);
     }
 
@@ -1323,6 +1333,54 @@ class BaseTranspiler {
         return undefined;
     }
 
+    printTemplateExpression(node, identation) {
+        return "";
+    }
+
+    printForOfStatement(node, identation) {
+        return "";
+    }
+
+    printForInStatement(node, identation) {
+        return "";
+    }
+
+    printSwitchStatement(node, identation) {
+        return "";
+    }
+
+    printEnumDeclaration(node, identation) {
+        return "";
+    }
+
+    printTypeOfExpression(node, identation) {
+        return "";
+    }
+
+    printNonNullExpression(node, identation) {
+        return this.printNode(node.expression, identation);
+    }
+
+    printRegularExpressionLiteral(node, identation) {
+        return this.printStringLiteral({ text: node.text });
+    }
+
+    printVoidExpression(node, identation) {
+        return this.NULL_TOKEN || "";
+    }
+
+    printMetaProperty(node, identation) {
+        return this.NULL_TOKEN || "";
+    }
+
+    printInterfaceDeclaration(node, identation) {
+        return "";
+    }
+
+    printTypeAliasDeclaration(node, identation) {
+        return "";
+    }
+
     printThisKeyword(node, identation) {
         return this.THIS_TOKEN;
     }
@@ -1338,6 +1396,9 @@ class BaseTranspiler {
             }
             if (node.kind === SyntaxKind.SuperKeyword) {
                 return this.SUPER_TOKEN;
+            }
+            if (node.kind === SyntaxKind.ExpressionWithTypeArguments) {
+                return this.printNode(node.expression, identation);
             }
             if (node.kind === SyntaxKind.ReturnStatement) {
                 return this.printReturnStatement(this.wrapImplicitReturnAwait(node), identation);
@@ -1366,6 +1427,9 @@ class BaseTranspiler {
         for (const statement of node.statements.filter((s) => isImportDeclaration(s))) {
             const path = statement.moduleSpecifier.text;
             const importClause = statement.importClause;
+            if (!importClause) {
+                continue;
+            }
             const namedImports = importClause.namedBindings;
             if (!namedImports) {
                 result.push({ name: importClause.name.text, path, isDefault: true }); // default import
@@ -1416,7 +1480,7 @@ class BaseTranspiler {
     getESMExports(node): IFileExport[] {
         const result: IFileExport[] = [];
         for (const statement of node.statements.filter((s) => isExportDeclaration(s))) {
-            statement.exportClause?.elements.forEach((elem) => result.push({ name: elem.name.text, isDefault: false }));
+            statement.exportClause?.elements?.forEach((elem) => result.push({ name: elem.name.text, isDefault: false }));
         }
         for (const statement of node.statements.filter((s) => isExportAssignment(s))) {
             result.push({ name: statement.expression.getText(), isDefault: true });

@@ -281,6 +281,18 @@ declare class BaseTranspiler {
     printNullKeyword(node: any, identation: any): string;
     printContinueStatement(node: any, identation: any): string;
     printDeleteExpression(node: any, identation: any): any;
+    printTemplateExpression(node: any, identation: any): string;
+    printForOfStatement(node: any, identation: any): string;
+    printForInStatement(node: any, identation: any): string;
+    printSwitchStatement(node: any, identation: any): string;
+    printEnumDeclaration(node: any, identation: any): string;
+    printTypeOfExpression(node: any, identation: any): string;
+    printNonNullExpression(node: any, identation: any): string;
+    printRegularExpressionLiteral(node: any, identation: any): any;
+    printVoidExpression(node: any, identation: any): string;
+    printMetaProperty(node: any, identation: any): string;
+    printInterfaceDeclaration(node: any, identation: any): string;
+    printTypeAliasDeclaration(node: any, identation: any): string;
     printThisKeyword(node: any, identation: any): string;
     printNode(node: any, identation?: number): string;
     getFileESMImports(node: any): IFileImport[];

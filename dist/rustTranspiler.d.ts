@@ -180,6 +180,26 @@ export declare class RustTranspiler extends BaseTranspiler {
     quotedStringLiteral(text: string): string;
     static readonly RUST_NAME_VALUE_IMPORTS: Set<string>;
     static readonly RUST_NUMBER_CONSTANT_IMPORTS: Set<string>;
+    static readonly RUST_KW_SET: Set<string>;
+    private rustFileDeclCache;
+    static readonly RUST_STATIC_GLOBALS: Set<string>;
+    collectFileDeclInfo(node: any): {
+        enumNames: Set<string>;
+        classNames: Set<string>;
+        interfaceNames: Set<string>;
+        typeNames: Set<string>;
+        valueNames: Set<string>;
+        mutableStaticFields: Map<string, Set<string>>;
+    };
+    isTsVoidReturnAnnotation(typeNode: any): boolean;
+    mapTsTypeNodeToRust(typeNode: any, optional: boolean, fileInfo: {
+        enumNames: Set<string>;
+        classNames: Set<string>;
+        interfaceNames: Set<string>;
+        typeNames: Set<string>;
+    }, selfTypeName?: string, allowUnit?: boolean): string;
+    rustSafeIdent(raw: string): string;
+    transformCallExpressionName(name: string, nameNode?: any): string;
     printIdentifier(node: any): string;
     private static readonly RUST_COPY_SCALAR_KINDS;
     rustOwnedUseMark(node: any, text: string): string;
@@ -239,6 +259,7 @@ export declare class RustTranspiler extends BaseTranspiler {
     rustReadPrintsValue(node: any): boolean;
     rustBooleanComparableType(type: any): boolean;
     printNativeEqualityComparison(left: any, right: any, op: any): string;
+    printNativeEqualityComparison_DISABLED(left: any, right: any, op: any): string;
     typeOfNodeIfAny(node: Node): Type | undefined;
     isValueLengthType(type: Type | undefined): boolean;
     printArrayLength(node: any, identation: any, leftExpr?: any): any;
@@ -313,12 +334,13 @@ export declare class RustTranspiler extends BaseTranspiler {
     foldNegateLiteral(operandText: string): string | undefined;
     ensureRef(expr: string): string;
     isNumberTyped(node: any): boolean;
-    isBooleanPosition(node: any): boolean;
+    isBooleanPosition(node: any): any;
     private rustNativeCompares;
     printNativeNumericComparison(node: any, operator: any, leftText: any, rightText: any): string;
     rustNumericOperandKind(node: any): string | undefined;
     orderedComparisonOperand(node: any): any;
     printNativeOrderedComparison(node: any, op: any, left: any, right: any): string | undefined;
+    printNativeOrderedComparison_DISABLED(node: any, op: any, left: any, right: any): string | undefined;
     /** True when the operands prove the helper's answer, so the comparison runs on `as_f64` unwraps. */
     rustOrderedOperandsProven(op: any, left: any, right: any): boolean;
     printNativeIndexOfLiteralTest(node: any, op: any, left: any, right: any): string | undefined;
@@ -331,16 +353,18 @@ export declare class RustTranspiler extends BaseTranspiler {
     isNativeStringConcatPair(leftType: any, rightType: any): boolean;
     printNativeAssignmentArithmetic(op: any, left: any, right: any, leftText: any, rightText: any): string | undefined;
     printNativeArithmetic(op: any, left: any, right: any, leftText: any, rightText: any): string | undefined;
+    printNativeArithmetic_DISABLED(op: any, left: any, right: any, leftText: any, rightText: any): string | undefined;
     rustConcatLiteralText(node: any, text: string, other: any): string;
     rustFormatConcatText(leftText: string, rightText: string): string;
     private rustFormatPrints;
     /** The `+` node (or the `+=` node) printed the native concat arm: record its unboxed `format!` and return the box. */
     rustRecordFormatConcat(node: any, leftText: string, rightText: string): string;
-    /** A `.toString()` call printed as a whole `Value::Str(format!("{}", x).into())`: record the `format!` and return the box. */
+    /** A `.toString()` call printed as a whole `Value::str_from(format!("{}", x))`: record the `format!` and return the box. */
     rustRecordFormatToString(node: any, name: string): string;
     rustUnboxedFormatOf(node: any): string | undefined;
     printNativeNumeric(op: any, leftText: string, rightText: string): string;
     private static readonly RUST_TYPEOF_HELPERS;
+    private isRustBoolExprText;
     printCustomBinaryExpressionIfAny(node: any, identation: any): any;
     printBinaryExpression(node: any, identation: any): any;
     /** The boxed own-container call converted straight back (`Value::Dict(c).into_dict()`) is the call `c` itself. */
@@ -372,6 +396,7 @@ export declare class RustTranspiler extends BaseTranspiler {
     private rustNilLocalDecisions;
     /** `'str' | 'int' | 'bool'` when the nil-declared local prints `Option<..>`, else undefined. */
     rustNilLocalKind(declaration: any): string | undefined;
+    rustNilLocalKind_DISABLED(declaration: any): string | undefined;
     private rustNilCandidateNames;
     private rustNilDeciding;
     private rustNilBoolAssumed;
@@ -512,7 +537,7 @@ export declare class RustTranspiler extends BaseTranspiler {
     /** `return x` in a method the typed-return table prints `-> bool`: the local is that return as is. */
     rustBoolTypedReturnUse(n: Node): boolean;
     private rustBoolParamDecisions;
-    rustParamPrintsBool(param: any): boolean;
+    rustParamPrintsBool(_param: any): boolean;
     rustParamPrintsBoolUncached(param: any): boolean;
     /** `x === true|false` / `x !== true|false` on a native `bool` parameter, read as a condition: the same truth test. */
     rustBoolParamLiteralTest(n: any): boolean;
@@ -649,6 +674,7 @@ export declare class RustTranspiler extends BaseTranspiler {
     private rustScalarGuarded;
     /** The Rust kind (`ostr|oint|onum|str|int|num|bool`) a scalar local is declared with, else undefined. */
     rustScalarLocalKind(declaration: any): string | undefined;
+    rustScalarLocalKind_DISABLED(declaration: any): string | undefined;
     rustScalarSolveScope(scope: any): void;
     /** ya: the scope whose settled decisions an alias write may read (phase 2 of `rustScalarSolveScope`). */
     private rustScalarAliasScope;
@@ -770,6 +796,7 @@ export declare class RustTranspiler extends BaseTranspiler {
     private rustBaseTypedBare;
     /** The native kind a method declaration returns under the table, else undefined. */
     rustMethodTypedReturnKind(node: any): string | undefined;
+    rustMethodTypedReturnKind_DISABLED(node: any): string | undefined;
     /** The scalar kind of rustBaseTypedReturnKindAll (an `odict` call is no scalar). */
     rustBaseTypedReturnKind(expr: any): string | undefined;
     /** `x.m(..)` whose member resolves to a table method of the base tier (or a typed override of one). */
@@ -1678,6 +1705,7 @@ export declare class RustTranspiler extends BaseTranspiler {
     private static readonly RUST_PRO_TIER_FILE;
     /** `'str'` when the method is emitted `-> Option<String>`, else undefined. */
     rustNativeStrReturnKind(node: Node): string | undefined;
+    rustNativeStrReturnKind_DISABLED(node: Node): string | undefined;
     private rustMethodOverrides;
     private rustClassAncestorTables;
     private rustAncestorMethodTables;
@@ -1724,8 +1752,39 @@ export declare class RustTranspiler extends BaseTranspiler {
         name: string;
         init: string;
     }>;
+    printSuperCallInsideConstructor(node: any, identation: any): string;
     printStruct(node: any, identation: any): string;
+    toScreamingSnakeIdent(raw: string): string;
     printNewMethod(node: any, identation: any): string;
+    classGetters: Set<string>;
+    classMethodArity: Map<string, number>;
+    classStaticMethods: Set<string>;
+    classOwnFields: Set<string>;
+    classHasAbstractMethods: boolean;
+    superClassName: string | undefined;
+    externalFnArity: Map<string, number>;
+    externalFnRestIndex: Map<string, number>;
+    externalMethodArity: Map<string, number>;
+    externalClassNames: Set<string>;
+    externalClassStaticMembers: Map<string, Map<string, {
+        kind: 'method' | 'getter' | 'mutField' | 'constField';
+        owner: string;
+        arity?: number;
+        restIndex?: number;
+    }>>;
+    externalNsFnCalls: Map<string, Map<string, {
+        target: string;
+        arity?: number;
+    }>>;
+    rustObjCounter: number;
+    rustTryRetCounter: number;
+    rustTryRetStack: Array<{
+        tryNode: any;
+        retVar: string;
+        didRetVar: string;
+    }>;
+    inStaticMethod: boolean;
+    classExtendsError: boolean;
     printClass(node: any, identation: any): string;
     printMethodDefinition(node: any, identation: any): string;
     rustSignatureTable: Map<any, RustMethodSignature>;
@@ -2246,7 +2305,8 @@ export declare class RustTranspiler extends BaseTranspiler {
     rust73hParseStrLocalKind(arg: any): string | undefined;
     /** ral-73h: `n` is the sole bare argument of a global `parseInt` / `parseFloat` call. */
     rust73hParseArgUse(n: any): boolean;
-    printNativeParseCall(node: CallExpression): string | undefined;
+    printNativeParseCall(_node: CallExpression): string | undefined;
+    _unusedPrintNativeParseCall(node: CallExpression): string | undefined;
     isNodeInsideNode(node: Node, container: Node): boolean;
     rootPlaceText(node: Node): string | undefined;
     isNativeAccessPositionSafe(node: Node, ignoreAssign?: Node): boolean;
@@ -2342,9 +2402,24 @@ export declare class RustTranspiler extends BaseTranspiler {
     printNativeIncrement(op: any, operand: any, operandText: string): string | undefined;
     printPrefixUnaryExpression(node: any, identation: any): any;
     printObjectLiteralExpression(node: any, identation: any): string;
+    rustWrapFnRef(exprNode: any): string | undefined;
     rustObjectLiteralBlock(node: any, identation: any): string;
     printArrayLiteralExpression(node: any, identation: any): string;
     printDeleteExpression(node: any, identation: any): string;
+    printTemplateExpression(node: any, identation: any): string;
+    printForOfStatement(node: any, identation: any): string;
+    printForInStatement(node: any, identation: any): string;
+    printSwitchStatement(node: any, identation: any): string;
+    printEnumDeclaration(node: any, identation: any): string;
+    printVoidExpression(node: any, identation: any): string;
+    printInterfaceDeclaration(node: any, identation: any): string;
+    printTypeAliasDeclaration(node: any, identation: any): string;
+    private rustHoistedBlockFns;
+    private rustHoistedBlockVars;
+    printBlock(node: any, identation: any, chainBlock?: boolean): string;
+    printModuleDeclaration(node: any, identation: any): string;
+    printTypeOfExpression(node: any, identation: any): string;
+    printExpressionStatement(node: any, identation: any): string;
     /** `delete this.options['k'][key]`: remove inside the stored sub-dict itself, not from a cloned read of it. */
     rustOptionsSubDictDelete(node: DeleteExpression): string | undefined;
     printInstanceOfExpression(node: any, identation: any): string;
@@ -2355,7 +2430,7 @@ export declare class RustTranspiler extends BaseTranspiler {
     printArrayIsArrayCall(node: any, identation: any, parsedArg?: any): string;
     /** `Object.keys/values(p)` on a shadowed Dict parameter (`IndexMap`; `Null` shadows the empty map, the helper's `[]`). */
     printShadowEnum(node: any, kind: 'keys' | 'values'): string | undefined;
-    printObjectKeysCall(node: any, identation: any, parsedArg?: any): any;
+    printObjectKeysCall(node: any, identation: any, parsedArg?: any): string;
     printObjectValuesCall(node: any, identation: any, parsedArg?: any): string;
     bearerEnum(node: any, kind: 'keys' | 'values'): string | undefined;
     /** The single plain-identifier argument of `Object.keys/values(…)`. */
@@ -2424,7 +2499,7 @@ export declare class RustTranspiler extends BaseTranspiler {
     rustPresenceTest(n: any): string | undefined;
     printPresenceFlagTest(left: any, right: any, op: any): string | undefined;
     rustCatchBindingIsRead(block: Node, name: string): boolean;
-    printTryStatement(node: any, identation: any): string;
+    printTryStatement(node: any, identation: any): any;
     /** A statement every path of which returns or throws. */
     rustStatementAlwaysExits(s: any): boolean;
     printRustBoolReturnTry(node: any, identation: any, read: boolean, caught: boolean): string | undefined;
@@ -2668,7 +2743,8 @@ export declare class RustTranspiler extends BaseTranspiler {
     private rustReadBearerDecisions;
     /** The container kind a local is declared as, or undefined (no proof). */
     rustReadBearerKind(node: any): 'list' | 'map' | undefined;
-    rustReadBearerKindOfDeclaration(declaration: any): 'list' | 'map' | false;
+    rustReadBearerKindOfDeclaration(_declaration: any): 'list' | 'map' | false;
+    _unusedRustReadBearerKindOfDeclaration(declaration: any): 'list' | 'map' | false;
     private rust90rCompareLeftBearers;
     private rust90rForwardListCalls;
     rust90rMoveBearer(declaration: VariableDeclaration): boolean;
@@ -2697,6 +2773,7 @@ export declare class RustTranspiler extends BaseTranspiler {
     private static readonly RUST_BORROWED_ANY_KEY_READERS;
     private rustBorrowedDictDecisions;
     rustBorrowedDictLocal(declaration: any): boolean;
+    rustBorrowedDictLocal_DISABLED(declaration: any): boolean;
     private rustBorrowedPending;
     /** ral-49a: an alias refused while its source was open: no decision derived from that refusal is cached. */
     private rustSbAliasReask;
@@ -2812,7 +2889,8 @@ export declare class RustTranspiler extends BaseTranspiler {
     /** The value argument of `client.resolve|reject(value, hash)` on a ws handle: the hand-written method takes `impl Into<Value>`. */
     rustLentWsSettleSlot(call: any, arg: any): boolean;
     private rustNilMapDecisions;
-    rustNilMapLocal(declaration: any): boolean;
+    rustNilMapLocal(_declaration: any): boolean;
+    _unusedRustNilMapLocal(declaration: any): boolean;
     rustNilMapLocalUncached(declaration: any): boolean;
     private rustNilListLocals;
     /** ral-67c: `x = this.extend (x, y)` (base `extend`, y not naming x) on a `let` whose declared type node is `NullableDict` / `Dict`. */
@@ -2953,7 +3031,8 @@ export declare class RustTranspiler extends BaseTranspiler {
     /** The typed declaration line (`: crate::value::Dict = .. .into_dict()`, about 40 chars more) stays within 400 chars. */
     rustDictKeyReadLineOk(declaration: any, name: string): boolean;
     /** `crate::value::KeyRead::key_read(&&m, "k")` for a direct read on a dict-typed local, else undefined. */
-    printDictKeyRead(node: any): string | undefined;
+    printDictKeyRead(_node: any): string | undefined;
+    printDictKeyReadDisabled(node: any): string | undefined;
     rustDictTernaryInit(init: any): boolean;
     rustDictTernaryArm(arm: any): boolean;
     /** A local as one arm of a ternary that initialises another `let`, with no loop or closure in between. */
@@ -2986,7 +3065,8 @@ export declare class RustTranspiler extends BaseTranspiler {
         kind: 'dict' | 'list';
     } | undefined;
     /** `let mut x: Option<crate::value::Dict> = <init>.into_opt_dict()` (`None` when declared empty). */
-    printOptContainerDeclaration(declaration: any, varName: string, indent: string): string | undefined;
+    printOptContainerDeclaration(_declaration: any, _varName: string, _indent: string): string | undefined;
+    _unusedPrintOptContainerDeclaration(declaration: any, varName: string, indent: string): string | undefined;
     rustOptDictNativeInit(init: any, printed: string): string | undefined;
     rustTypedListRowDict(init: any, printed: string): string | undefined;
     private static readonly RUST_RECORD_MAP_TYPES;
@@ -3138,6 +3218,7 @@ export declare class RustTranspiler extends BaseTranspiler {
     private rustLentListBoxes;
     rustAliasSourcePending(declaration: any): boolean;
     rustLentListLocal(declaration: any): boolean;
+    rustLentListLocal_DISABLED(declaration: any): boolean;
     /** A call that yields a string list on every path (never `undefined`). */
     rustLentListSource(init: any): boolean;
     rust90rgLentListAliasSource(init: Node): VariableDeclaration | undefined;
@@ -3570,6 +3651,7 @@ export declare class RustTranspiler extends BaseTranspiler {
     /** ral-80d: optional list locals held in the split list-vs-map-vs-null form (a second `<name>__map` binding). */
     private rust80dSplitLocals;
     rustOptListLocal(declaration: any): boolean;
+    rustOptListLocal_DISABLED(declaration: any): boolean;
     /** A base-tier list source that may return `undefined` (a `safeList*` default must be absent or nullish). */
     rustOptListSource(node: any): boolean;
     rustOptListLocalUncached(declaration: any): boolean;
@@ -3624,6 +3706,7 @@ export declare class RustTranspiler extends BaseTranspiler {
     private rustHandedDictDecisions;
     private rustPromiseAllPendingHits;
     rustHandedDictLocal(declaration: any): boolean;
+    rustHandedDictLocal_DISABLED(declaration: any): boolean;
     /** `this.m (..)` resolved to the base tier, `m` in `names`. */
     rustBaseCallNamed(call: any, names: Set<string>): boolean;
     rustHandedDictLocalUncached(declaration: any): boolean;
@@ -3655,7 +3738,7 @@ export declare class RustTranspiler extends BaseTranspiler {
     rustShortDestrHeads: WeakSet<any>;
     rustDestrBoxLineOk(n: any): boolean;
     /** A nil-declared slot local typed as the map. */
-    rustNilSlotDictLocal(declaration: any): boolean;
+    rustNilSlotDictLocal(_declaration: any): boolean;
     /** ral-46g: the reassigned handed map written at slot 1 of `[ a, x ] = this.handle*AndParams (..)`, else undefined. */
     rustHandedSlotWriteOf(node: any): any;
     rustNilSlotDictOf(node: any): any;
@@ -3927,6 +4010,7 @@ export declare class RustTranspiler extends BaseTranspiler {
     provenDictFieldEnum(node: any, parsedArg: string | undefined, kind: 'keys' | 'values'): string | undefined;
     /** Printed receiver usable as a method receiver, else undefined. */
     rustNativeStringReceiver(node: any, receiverText: string, kind?: string): string | undefined;
+    rustNativeStringReceiver_DISABLED(node: any, receiverText: string, kind?: string): string | undefined;
     /** Escaped text of a string-literal argument, else undefined. */
     rustNativeStringLiteralArg(node: any): string | undefined;
     printNativeStringCase(node: any, receiverText: string, method: string): string | undefined;
@@ -4696,7 +4780,7 @@ export declare class RustTranspiler extends BaseTranspiler {
     rustH140R05PromiseAllVecText(expr: any): string | undefined;
     rustH140R05PromiseAllListText(expr: any): string | undefined;
     printH140R05PromiseAllAwait(node: any, _identation: any): string | undefined;
-    static readonly RUST_H140R06_DATE_NOW_I64 = "std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)";
+    static readonly RUST_H140R06_DATE_NOW_I64 = "date_now_ms()";
     rustH140R06IsDateNowCall(node: any): boolean;
     rustH140R06FoldNumericParseFloat(name: string, arg: any): string | undefined;
     rustH140R06NativeIncludes(node: any, receiverText: string | undefined): string | undefined;
