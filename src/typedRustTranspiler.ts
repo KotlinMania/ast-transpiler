@@ -1161,7 +1161,9 @@ export class TypedRustTranspiler {
                     const d = this.ck.getResolvedSignature(n).declaration?.resolve(), i = os.findIndex(o => o.pos === d?.pos);
                     if (i < 0) return this.no(n, 'call of an overloaded function');
                     const r = this.args(this.overload(it, i, n), n, want, new Map());
-                    return this.narrow({ code: `${this.item(overloadName(it.name, i), it.module)}${this.turbofish(r.targs)}(${r.args.join(', ')})?`, rt: r.ret }, this.ck.getTypeAtLocation(n), n);
+                    const e = { code: `${this.item(overloadName(it.name, i), it.module)}${this.turbofish(r.targs)}(${r.args.join(', ')})?`, rt: r.ret };
+                    // a body that returns `any` was never checked against the overload, so what the body returns is the truth
+                    return it.node.type?.kind === K.AnyKeyword ? e : this.narrow(e, this.ck.getTypeAtLocation(n), n);
                 }
                 const r = this.args(this.signature(it.node, n), n, want, new Map());
                 return { code: `${this.item(it.name, it.module)}${this.turbofish(r.targs)}(${r.args.join(', ')})?`, rt: r.ret };
@@ -1806,7 +1808,7 @@ export class TypedRustTranspiler {
     private enumItem(info: EnumInfo, n: Node): string {
         const g = this.generics(info.tps), a = this.generics(info.tps, false), first = this.classes.get((info.members[0].rt as any).key)!;
         let methods = '';
-        for (const m of first.node.members) {
+        for (const m of first.node?.members ?? []) {
             if (m.kind !== K.MethodDeclaration || !m.body || (m.modifiers ?? []).some((x: Node) => x.kind === K.StaticKeyword)) continue;
             const name = this.memberName(m), hit = this.method({ k: 'enum', key: info.key, args: info.tps.map(p => ({ k: 'param', ...p })) }, name, n);
             if (!hit) continue;
