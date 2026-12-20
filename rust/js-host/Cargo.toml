@@ -1,0 +1,15 @@
+[package]
+name = "js-host"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "What a JavaScript package asks of its host, answered by libraries that KotlinMania has ports of"
+
+[dependencies]
+base64 = "=0.22.1"
+constant_time_eq = "=0.3.1"
+js-value = { path = "../js-value" }
+pem = "=4.0.0"
+ring = "=0.17.14"
+untrusted = "=0.9.0"
+url = "=2.5.8"

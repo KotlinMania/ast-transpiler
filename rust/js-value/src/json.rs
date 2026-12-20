@@ -1,4 +1,4 @@
-//! JSON (ECMA-262, section 25.5). The wording of a syntax error is this crate's own.
+//! JSON (ECMA-262, section 25.5). A syntax error is worded as V8 words it.
 use crate::array::{create, item, length};
 use crate::object::{Call, Kind, Object, Prop};
 use crate::realm::{methods, tagged, throw};
@@ -9,16 +9,39 @@ use crate::{array, call, get, get_key, object};
 struct Origin { v: Value, text: Option<JsString>, parts: Vec<(Key, Origin)> }
 struct Reader<'a> { s: &'a [u16], i: usize, told: bool, last: Vec<Origin>, keys: Vec<Key> }
 impl Reader<'_> {
+    /// What stands here cannot begin or go on with a value. The message shows up to ten characters on each side of it.
     fn bad<T>(&self) -> Result<T, Value> {
-        if self.i >= self.s.len() { return throw("SyntaxError", "Unexpected end of JSON input"); }
-        throw("SyntaxError", &format!("Unexpected token '{}' in JSON at position {}", String::from_utf16_lossy(&self.s[self.i..self.i + 1]), self.i))
+        const SIDE: usize = 10;
+        let (i, n) = (self.i, self.s.len());
+        match self.s.get(i) { None => return throw("SyntaxError", "Unexpected end of JSON input"), Some(45 | 48..=57) => return self.at("Unexpected number"), Some(34) => return self.at("Unexpected string"), _ => {} }
+        let quoted = |m: &mut Vec<u16>, part: &[u16]| { m.push(34); m.extend(part); m.push(34); };
+        let mut m: Vec<u16> = vec![];
+        if ["NaN", "Infinity", "undefined", "[object Object]"].iter().any(|w| w.encode_utf16().eq(self.s.iter().copied())) { quoted(&mut m, self.s); } else {
+            m.extend("Unexpected token '".encode_utf16()); m.push(self.s[i]); m.extend("', ".encode_utf16());
+            let (from, to) = if n <= 2 * SIDE { (0, n) } else { (i.saturating_sub(SIDE), if i + SIDE < n { i + SIDE } else { n }) };
+            if from > 0 || n > 2 * SIDE && i >= SIDE { m.extend([46; 3]); }
+            quoted(&mut m, &self.s[from..to]);
+            if n > 2 * SIDE && (i < SIDE || i + SIDE < n) { m.extend([46; 3]); }
+        }
+        m.extend(" is not valid JSON".encode_utf16());
+        Err(crate::error::make("SyntaxError", Some(JsString::from(m))))
+    }
+    fn at<T>(&self, what: &str) -> Result<T, Value> {
+        let (mut line, mut start, mut i) = (1, 0, 0);
+        while i < self.i {
+            if self.s[i] == 13 && i + 1 < self.i && self.s[i + 1] == 10 { i += 1; }
+            if matches!(self.s[i], 10 | 13) { line += 1; start = i + 1; }
+            i += 1;
+        }
+        let what = if what.ends_with(" after") { format!("{what} JSON") } else { format!("{what} in JSON") };
+        throw("SyntaxError", &format!("{what} at position {} (line {line} column {})", self.i, self.i - start + 1))
     }
     fn space(&mut self) { while matches!(self.s.get(self.i), Some(9 | 10 | 13 | 32)) { self.i += 1; } }
     fn word(&mut self, w: &str, v: Value) -> Completion {
         for c in w.encode_utf16() { if self.s.get(self.i) != Some(&c) { return self.bad(); } self.i += 1; }
         Ok(v)
     }
-    fn expect(&mut self, c: u8) -> Result<(), Value> { self.space(); if self.s.get(self.i) == Some(&(c as u16)) { self.i += 1; Ok(()) } else { self.bad() } }
+    fn expect(&mut self, c: u8, without: &str) -> Result<(), Value> { self.space(); if self.s.get(self.i) == Some(&(c as u16)) { self.i += 1; Ok(()) } else { self.at(without) } }
     fn value(&mut self) -> Completion {
         self.space();
         if !self.told { return self.one(); }
@@ -35,16 +58,18 @@ impl Reader<'_> {
             Some(b'{') => {
                 self.i += 1; let o = object(); self.space();
                 if self.s.get(self.i) == Some(&125) { self.i += 1; return Ok(Value::Object(o)); }
+                let mut without = "Expected property name or '}'";
                 loop {
-                    self.space(); if self.s.get(self.i) != Some(&34) { return self.bad(); }
-                    let k = Key::String(self.string()?); self.expect(b':')?; let v = self.value()?; create(&o, &k, v)?; if self.told { self.keys.push(k); }
-                    self.space(); if self.s.get(self.i) == Some(&44) { self.i += 1; } else { self.expect(b'}')?; return Ok(Value::Object(o)); }
+                    self.space(); if self.s.get(self.i) != Some(&34) { return self.at(without); }
+                    without = "Expected double-quoted property name";
+                    let k = Key::String(self.string()?); self.expect(b':', "Expected ':' after property name")?; let v = self.value()?; create(&o, &k, v)?; if self.told { self.keys.push(k); }
+                    self.space(); if self.s.get(self.i) == Some(&44) { self.i += 1; } else { self.expect(b'}', "Expected ',' or '}' after property value")?; return Ok(Value::Object(o)); }
                 }
             }
             Some(b'[') => {
                 self.i += 1; let mut all = vec![]; self.space();
                 if self.s.get(self.i) == Some(&93) { self.i += 1; return Ok(array(all)); }
-                loop { all.push(self.value()?); self.space(); if self.s.get(self.i) == Some(&44) { self.i += 1; } else { self.expect(b']')?; return Ok(array(all)); } }
+                loop { all.push(self.value()?); self.space(); if self.s.get(self.i) == Some(&44) { self.i += 1; } else { self.expect(b']', "Expected ',' or ']' after array element")?; return Ok(array(all)); } }
             }
             Some(b'"') => self.string().map(Value::String),
             Some(b't') => self.word("true", Value::Bool(true)), Some(b'f') => self.word("false", Value::Bool(false)), Some(b'n') => self.word("null", Value::Null),
@@ -52,13 +77,13 @@ impl Reader<'_> {
             _ => self.bad(),
         }
     }
-    fn digits(&mut self) -> Result<(), Value> { let at = self.i; while matches!(self.s.get(self.i), Some(48..=57)) { self.i += 1; } if self.i == at { self.bad() } else { Ok(()) } }
+    fn digits(&mut self, without: &str) -> Result<(), Value> { let at = self.i; while matches!(self.s.get(self.i), Some(48..=57)) { self.i += 1; } if self.i == at { self.at(without) } else { Ok(()) } }
     fn number(&mut self) -> Completion {
         let at = self.i;
         if self.s[self.i] == 45 { self.i += 1; }
-        if self.s.get(self.i) == Some(&48) { self.i += 1; } else { self.digits()?; }
-        if self.s.get(self.i) == Some(&46) { self.i += 1; self.digits()?; }
-        if matches!(self.s.get(self.i), Some(69 | 101)) { self.i += 1; if matches!(self.s.get(self.i), Some(43 | 45)) { self.i += 1; } self.digits()?; }
+        if self.s.get(self.i) == Some(&48) { self.i += 1; if matches!(self.s.get(self.i), Some(48..=57)) { return self.at("Unexpected number"); } } else { self.digits("No number after minus sign")?; }
+        if self.s.get(self.i) == Some(&46) { self.i += 1; self.digits("Unterminated fractional number")?; }
+        if matches!(self.s.get(self.i), Some(69 | 101)) { self.i += 1; if matches!(self.s.get(self.i), Some(43 | 45)) { self.i += 1; } self.digits("Exponent part is missing a number")?; }
         Ok(Value::Number(decimal(&String::from_utf16_lossy(&self.s[at..self.i]))))
     }
     fn string(&mut self) -> Result<JsString, Value> {
@@ -70,13 +95,23 @@ impl Reader<'_> {
                     self.i += 1;
                     out.push(match self.s.get(self.i) {
                         Some(&c @ (34 | 92 | 47)) => c, Some(98) => 8, Some(102) => 12, Some(110) => 10, Some(114) => 13, Some(116) => 9,
-                        Some(117) => match self.s.get(self.i + 1..self.i + 5).and_then(|d| digits_of(d, 16)) { Some(n) => { self.i += 4; n as u16 } None => return self.bad() },
+                        Some(117) => {
+                            let mut n = 0;
+                            for _ in 0..4 {
+                                self.i += 1;
+                                let Some(d) = self.s.get(self.i).and_then(|c| digits_of(&[*c], 16)) else { return self.at("Bad Unicode escape") };
+                                n = n * 16 + d as u16;
+                            }
+                            n
+                        }
+                        Some(0..=255) => return self.at("Bad escaped character"),
                         _ => return self.bad(),
                     });
                     self.i += 1;
                 }
                 Some(&c) if c >= 32 => { out.push(c); self.i += 1; }
-                _ => return self.bad(),
+                Some(_) => return self.at("Bad control character in string literal"),
+                None => return self.at("Unterminated string"),
             }
         }
     }
@@ -85,7 +120,7 @@ pub fn parse(s: &JsString) -> Completion { Ok(read(s, false)?.0) }
 fn read(s: &JsString, told: bool) -> Result<(Value, Option<Origin>), Value> {
     let mut r = Reader { s: s.units(), i: 0, told, last: vec![], keys: vec![] };
     let v = r.value()?; r.space();
-    if r.i < r.s.len() { return r.bad(); }
+    if r.i < r.s.len() { return r.at("Unexpected non-whitespace character after"); }
     Ok((v, r.last.pop()))
 }
 /// The reviver, from the inside out.

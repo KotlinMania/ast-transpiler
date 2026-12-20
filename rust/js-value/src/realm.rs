@@ -100,13 +100,17 @@ fn build() -> Object {
     // every other name the language has
     for (path, names) in crate::names::NAMES {
         let Some(on) = find(&g, path) else { continue };
-        for full in names.iter() {
-            let name = &full[full.len() - full.rsplit('.').next().unwrap_or("").len()..];
-            let k = match name.strip_prefix("@@") { Some(s) => symbol_key(s), None => key(name) };
-            if !on.has_raw(&k) && !(matches!(on.0.kind, Kind::Array(_) | Kind::String(_)) && name == "length") { on.put_prop(k, Prop::Missing(full)); }
-        }
+        fill(&on, names);
     }
     g
+}
+/// Put in the `names` that `on` does not have, as missing.
+pub fn fill(on: &Object, names: &[&'static str]) {
+    for full in names.iter() {
+        let name = &full[full.len() - full.rsplit('.').next().unwrap_or("").len()..];
+        let k = match name.strip_prefix("@@") { Some(s) => symbol_key(s), None => key(name) };
+        if !on.has_raw(&k) && !(matches!(on.0.kind, Kind::Array(_) | Kind::String(_)) && name == "length") { on.put_prop(k, Prop::Missing(full)); }
+    }
 }
 fn find(g: &Object, path: &str) -> Option<Object> {
     let mut at = g.clone();

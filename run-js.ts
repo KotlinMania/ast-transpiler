@@ -7,6 +7,9 @@
 //        [--without name,...] names of the language or of Node that the package does without, as it does in a host that has fewer
 //        [--text] keep the source text of each function, for a package that asks for one (`f.toString()`)
 //
+// What the package asks of its host, `require('crypto')` or `Buffer`, goes to rust/js-host, which answers it from libraries
+// that KotlinMania has ports of. A module of Node's that is not in HOST is refused.
+//
 // Every refusal is printed with its file and line. The exit code is 1 when anything was refused; nothing is written then.
 import * as fs from 'fs';
 import * as path from 'path';
@@ -21,7 +24,9 @@ for (let i = 0; i < argv.length; i++) if (argv[i] === '--only' || argv[i] === '-
 const [src, out] = pos.map(p => path.resolve(p)), name = opt.get('name')!;
 if (!src || !out || !name) { console.error('usage: tsx run-js.ts <package folder> <crate folder> --name <crate> [--packages <folder>]'); process.exit(2); }
 const list = (k: string): string[] => (opt.get(k) ?? '').split(',').filter(Boolean);
-const layer = path.join(path.dirname(fileURLToPath(import.meta.url)), 'rust/js-value');
+const rust = path.join(path.dirname(fileURLToPath(import.meta.url)), 'rust');
+const HOST = ['buffer', 'crypto', 'path', 'stream', 'util'], HOST_GLOBALS = ['Buffer', 'URL', 'process'];
+let host = false;
 const file = (p: string): string | undefined => [p, `${p}.js`, `${p}.json`, path.join(p, 'index.js')].find(c => fs.existsSync(c) && fs.statSync(c).isFile());
 const crateOf = (pkg: string): string => pkg.replace(/^@/, '').replace(/[/.]/g, '-');
 const manifest = (dir: string): any => JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
@@ -40,7 +45,8 @@ const found = new Map<string, string>(), queue: string[] = [], deps = new Set<st
 const resolve = (rel: string, ask: string): string | undefined => {
     if (ask.startsWith('.')) { const p = file(path.resolve(src, path.dirname(rel), ask)); if (!p) return undefined; const r = path.relative(src, p); take(r); return `crate::${place(r)}`; }
     const parts = ask.split('/'), pkg = parts.splice(0, ask.startsWith('@') ? 2 : 1).join('/'), inside = path.join(src, 'node_modules', pkg), own = fs.existsSync(inside);
-    if (!own && builtinModules.includes(ask.replace(/^node:/, ''))) return undefined;
+    const node = ask.replace(/^node:/, '');
+    if (!own && builtinModules.includes(node)) { if (!HOST.includes(node)) return undefined; host = true; return `js_host::${node}`; }
     const dir = own ? inside : folder(pkg);
     const p = dir && (parts.length ? file(path.join(dir, manifest(dir).exports?.[`./${parts.join('/')}`] ? pick(manifest(dir).exports[`./${parts.join('/')}`])! : parts.join('/'))) : entry(dir));
     if (!p) return undefined;
@@ -77,19 +83,22 @@ while (queue.length) {
 }
 api.close();
 
-const without = list('without');
+const without = list('without'), installs = HOST_GLOBALS.some(n => t.globals.has(n) && !without.includes(n));
 for (const r of t.refused) console.log(`refused  ${r.message}`);
 console.log(`${name}: ${found.size} files, ${lines} lines, ${t.refused.length} refused, requires ${[...deps].join(' ') || 'nothing'}, uses ${[...t.globals.keys()].sort().join(' ')}`);
 if (t.refused.length) process.exit(1);
 
 const write = (p: string, s: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
 fs.rmSync(path.join(out, 'src'), { recursive: true, force: true });
-for (const [r, code] of found) write(path.join(out, 'src', `${spelled(r)}.rs`), without.length && r === (first ? path.relative(src, first) : list('also')[0]) ? code.replace(/(fn body\(.*\n)/, `$1js::realm::without(&[${without.map(n => `"${n}"`).join(', ')}]);\n`) : code);
+for (const [r, code] of found) {
+    const before = (installs && !r.endsWith('.json') ? 'js_host::install();\n' : '') + (without.length && r === (first ? path.relative(src, first) : list('also')[0]) ? `js::realm::without(&[${without.map(n => `"${n}"`).join(', ')}]);\n` : '');
+    write(path.join(out, 'src', `${spelled(r)}.rs`), before ? code.replace(/(fn body\(.*\n)/, `$1${before}`) : code);
+}
 for (const [p, text] of extra) write(path.join(out, 'src', p), text);
 type Tree = Map<string, Tree>;
 const tree: Tree = new Map();
 for (const r of [...found.keys()].sort()) place(r).split('::').reduce((at, p) => { if (!at.has(p)) at.set(p, new Map()); return at.get(p)!; }, tree);
 const mods = (x: Tree): string => [...x].map(([k, v]) => v.size ? `pub mod ${k} {\n${mods(v)}}\n` : `pub mod ${k};\n`).join('');
 write(path.join(out, 'src/lib.rs'), `#![allow(non_snake_case, non_upper_case_globals, unused, clippy::all)]\n\n${mods(tree)}${first ? `\n/// What \`require("${name}")\` gives.\npub fn exports() -> js_value::Completion { ${place(path.relative(src, first))}::exports() }\n` : ''}`);
-const at = path.relative(out, layer);
-write(path.join(out, 'Cargo.toml'), `[package]\nname = "${crateOf(name)}"\nversion = "${opt.get('version') ?? '0.0.0'}"\nedition = "2021"\nlicense = "${opt.get('license') ?? ''}"\n\n[dependencies]\njs-value = { path = "${at}" }\n${[...deps].sort().map(d => `${crateOf(d)} = { path = "../${crateOf(d)}" }\n`).join('')}`);
+const at = path.relative(out, rust), stands = ['js-value', ...(host || installs ? ['js-host'] : [])];
+write(path.join(out, 'Cargo.toml'), `[package]\nname = "${crateOf(name)}"\nversion = "${opt.get('version') ?? '0.0.0'}"\nedition = "2021"\nlicense = "${opt.get('license') ?? ''}"\n\n[dependencies]\n${stands.map(c => `${c} = { path = "${at}/${c}" }\n`).join('')}${[...deps].sort().map(d => `${crateOf(d)} = { path = "../${d.replace(/^@/, '').replace('/', '-')}" }\n`).join('')}`);

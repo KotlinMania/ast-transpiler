@@ -38,6 +38,8 @@ pub enum Kind {
     WeakMap(RefCell<Entries>),
     WeakSet(RefCell<Entries>),
     Iterator(Box<dyn Fn() -> Result<Option<Value>, Value>>),
+    /// Something of the host's, which only `js-host` looks into.
+    Host(Box<dyn std::any::Any>),
 }
 
 /// An array's elements. One with attributes of its own has no place here: the layer stops on it.
@@ -427,5 +429,5 @@ fn grow(items: &mut Vec<Option<Value>>, len: usize) { if len > items.len() + (1 
 impl Object {
     pub(crate) fn forget(&self, k: &Key) { self.0.props.borrow_mut().shift_remove(k); }
     /// JavaScript has this property and the layer does not.
-    pub(crate) fn lacks(&self, k: &Key) -> bool { matches!(self.0.props.borrow().get(k), Some(Prop::Missing(_))) }
+    pub fn lacks(&self, k: &Key) -> bool { matches!(self.0.props.borrow().get(k), Some(Prop::Missing(_))) }
 }
