@@ -5,7 +5,7 @@ use crate::object::{Call, Entries, Kind, Object, Prop};
 use crate::realm::{constructor, getter, methods, proto, tagged, throw, WellKnown};
 use crate::value::*;
 use crate::{array, call, get, get_at, proto_from, shown};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 fn entries<'a>(cx: &'a Call, kind: &str) -> Result<&'a RefCell<Entries>, Value> {
     match (cx.this.as_object().map(|o| &o.0.kind), kind) {
@@ -30,13 +30,14 @@ fn new(cx: &Call, name: &'static str, kind: Kind, add: &'static str) -> Completi
 fn weak_key(v: &Value, what: &str) -> Result<(), Value> { match v { Value::Object(_) => Ok(()), Value::Symbol(s) if !s.0.registered => Ok(()), _ => throw("TypeError", &format!("Invalid value used {what}")) } }
 fn walk(cx: &Call, kind: &'static str, f: fn(&(Value, Value)) -> Value) -> Completion {
     entries(cx, kind)?;
-    let (mut on, mut i) = (Some(cx.this.clone()), 0);
+    let (on, at, done) = (cx.this.clone(), Cell::new(0), Cell::new(false));
     Ok(iterator(if kind == "Map" { "MapIterator" } else { "SetIterator" }, move || {
-        let Some(Value::Object(o)) = &on else { return Ok(None) };
+        let (Value::Object(o), false) = (&on, done.get()) else { return Ok(None) };
         let (Kind::Map(e) | Kind::Set(e)) = &o.0.kind else { return Ok(None) };
         let e = e.borrow();
-        while i < e.list.len() { i += 1; if let Some(x) = &e.list[i - 1] { return Ok(Some(f(x))); } }
-        drop(e); on = None; Ok(None)
+        while at.get() < e.list.len() { at.set(at.get() + 1); if let Some(x) = &e.list[at.get() - 1] { return Ok(Some(f(x))); } }
+        done.set(true);
+        Ok(None)
     }))
 }
 fn for_each(cx: &Call, kind: &'static str) -> Completion {

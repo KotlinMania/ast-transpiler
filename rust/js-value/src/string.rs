@@ -187,7 +187,7 @@ pub fn install(g: &Object) {
         ("trim", 0, |cx| trimmed(cx, "trim", true, true)), ("trimStart", 0, |cx| trimmed(cx, "trimStart", true, false)), ("trimEnd", 0, |cx| trimmed(cx, "trimEnd", false, true)),
         ("toLowerCase", 0, |cx| cased(&this(cx, "toLowerCase")?, str::to_lowercase)), ("toUpperCase", 0, |cx| cased(&this(cx, "toUpperCase")?, str::to_uppercase)),
         ("toString", 0, |cx| own(cx).map(Value::String)), ("valueOf", 0, |cx| own(cx).map(Value::String)),
-        ("@@iterator", 0, |cx| { let s = this(cx, "[Symbol.iterator]")?; let mut i = 0; Ok(iterator("StringIterator", move || { if i >= s.len() { i = usize::MAX; return Ok(None); } let (_, n) = point(&s, i); i += n; Ok(Some(Value::String(s.slice(i - n, i)))) })) })]);
+        ("@@iterator", 0, |cx| { let s = this(cx, "[Symbol.iterator]")?; let at = std::cell::Cell::new(0); Ok(iterator("StringIterator", move || { let i = at.get(); if i >= s.len() { return Ok(None); } let (_, n) = point(&s, i); at.set(i + n); Ok(Some(Value::String(s.slice(i, i + n)))) })) })]);
     let p = proto("String");
     for (old, new) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] { p.put_prop(key(old), crate::Prop::hidden(p.raw(&key(new)))); }
     const MARK: &str = "-_.!~*'()"; const RESERVED: &str = ";/?:@&=+$,#";

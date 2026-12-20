@@ -13,7 +13,7 @@ import { builtinModules } from 'module';
 import { fileURLToPath } from 'url';
 import { API } from 'typescript/sync';
 import { JsRustTranspiler } from './src/jsRustTranspiler.js';
-import { moduleOf } from './src/typedRustTranspiler.js';
+import { Unsupported, moduleOf } from './src/typedRustTranspiler.js';
 
 const argv = process.argv.slice(2), opt = new Map<string, string>(), pos: string[] = [];
 for (let i = 0; i < argv.length; i++) if (argv[i] === '--only') opt.set('only', 'yes'); else if (argv[i].startsWith('--')) opt.set(argv[i].slice(2), argv[++i]); else pos.push(argv[i]);
@@ -65,13 +65,13 @@ while (queue.length) {
     if (!js.length) continue;
     const snapshot: any = api.createSnapshot({ createPrograms: [{ rootFiles: js.map(r => path.join(src, r)), compilerOptions: { target: 99, module: 1, moduleResolution: 100, allowJs: true, checkJs: false, noEmit: true, noResolve: true, noLib: true, types: [], moduleDetection: 3 } }] } as any);
     const program = snapshot.operation.createdPrograms[0];
-    for (const r of js) { const sf = program.getSourceFile(path.join(src, r)); if (!sf) throw new Error(`${r} was not read`); lines += sf.text.split('\n').length; found.set(r, t.print(r, sf) ?? ''); }
+    for (const r of js) { const sf = program.getSourceFile(path.join(src, r)); if (!sf) throw new Error(`${r} was not read`); lines += sf.text.split('\n').length;
+        for (const d of program.getSyntacticDiagnostics(path.join(src, r))) t.refused.push(new Unsupported(`TypeScript cannot read this: ${d.text ?? d.messageText}`, `${r}:${sf.text.slice(0, d.pos ?? d.start ?? 0).split('\n').length}`));
+        found.set(r, t.print(r, sf) ?? ''); }
 }
 api.close();
 
-const without = list('without'), node = new Set(Object.getOwnPropertyNames(globalThis).filter(n => !['module', 'exports', 'require', '__filename', '__dirname'].includes(n) && !builtinModules.includes(n)));
-const layered = fs.readFileSync(path.join(layer, 'src/names.rs'), 'utf8').match(/\("", &\[(.*?)\]\)/)![1];
-void node; void layered;
+const without = list('without');
 for (const r of t.refused) console.log(`refused  ${r.message}`);
 console.log(`${name}: ${found.size} files, ${lines} lines, ${t.refused.length} refused, requires ${[...deps].join(' ') || 'nothing'}, uses ${[...t.globals.keys()].sort().join(' ')}`);
 if (t.refused.length) process.exit(1);

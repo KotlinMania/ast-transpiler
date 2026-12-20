@@ -12,7 +12,7 @@
 //   throw                      Err(value) out of the closure; every call is `?`
 //   require('./a')             crate::a::exports()?
 import { SyntaxKind as K, getLeadingCommentRanges } from 'typescript/ast';
-import { Scopes, isAssignment, isFunction, type Binding, type FnInfo, type Scope } from './jsScope.js';
+import { Scopes, bodyOf, isAssignment, isFunction, only, real, type Binding, type FnInfo, type Scope } from './jsScope.js';
 import { Unsupported, moduleOf } from './typedRustTranspiler.js';
 
 type Node = any;
@@ -25,10 +25,10 @@ interface Frame { fn: boolean, module: boolean, out: Set<string> }
 const RUST = new Set(['as', 'break', 'const', 'continue', 'crate', 'else', 'enum', 'extern', 'false', 'fn', 'for', 'if', 'impl', 'in', 'let', 'loop', 'match', 'mod', 'move', 'mut', 'pub', 'ref', 'return', 'static', 'struct',
     'trait', 'true', 'type', 'unsafe', 'use', 'where', 'while', 'async', 'await', 'dyn', 'abstract', 'become', 'box', 'do', 'final', 'macro', 'override', 'priv', 'typeof', 'unsized', 'virtual', 'yield', 'try', 'gen']);
 const TAKEN = new Set(['self', 'Self', 'super', 'crate', '_', 'js', 'cx', 'Ok', 'Err', 'Some', 'None', 'this', 'new_target', 'done', 'item', 'at', 'it']);
-const ident = (s: string): string => { const r = s.replace(/\$/g, '_d_'); return TAKEN.has(r) ? `${r}_` : RUST.has(r) ? `r#${r}` : r; };
+const ident = (s: string): string => { const r = s.replace(/\$/g, '_d_').replace(/[^\p{XIDC}]|^[^\p{XIDS}_]/gu, c => `_u${c.codePointAt(0)!.toString(16)}_`).normalize('NFC'); return TAKEN.has(r) ? `${r}_` : RUST.has(r) ? `r#${r}` : r; };
 const lone = (s: string): boolean => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
 const quote = (s: string): string => '"' + [...s].map(c => { const n = c.codePointAt(0)!; return c === '"' || c === '\\' ? '\\' + c : c === '\n' ? '\\n' : c === '\r' ? '\\r' : c === '\t' ? '\\t' : n < 32 || n === 127 || n === 0xFEFF || (n >= 0x2000 && n < 0x2070) || n === 0xA0 || n === 0x85 ? `\\u{${n.toString(16)}}` : c; }).join('') + '"';
-const number = (v: number): string => Number.isInteger(v) && Math.abs(v) < 1e21 ? `${v}.0` : `${v}`.includes('.') || `${v}`.includes('e') ? `${v}` : `${v}.0`;
+const number = (v: number): string => v === Infinity ? 'f64::INFINITY' : Number.isInteger(v) && Math.abs(v) < 1e21 ? `${v}.0` : `${v}`.includes('.') || `${v}`.includes('e') ? `${v}` : `${v}.0`;
 const UNDEFINED = 'js::Value::Undefined';
 const BINARY = new Map<number, [string, boolean]>([[K.PlusToken, ['add', false]], [K.MinusToken, ['sub', false]], [K.AsteriskToken, ['mul', false]], [K.SlashToken, ['div', false]], [K.PercentToken, ['rem', false]], [K.AsteriskAsteriskToken, ['pow', false]],
     [K.AmpersandToken, ['bit_and', false]], [K.BarToken, ['bit_or', false]], [K.CaretToken, ['bit_xor', false]], [K.LessThanLessThanToken, ['shl', false]], [K.GreaterThanGreaterThanToken, ['shr', false]], [K.GreaterThanGreaterThanGreaterThanToken, ['ushr', false]],
@@ -59,15 +59,15 @@ export class JsRustTranspiler {
     print(rel: string, sf: Node): string | undefined {
         this.rel = rel; this.sf = sf; this.count = 0; this.spelled = new Map(); this.frames = []; this.targets = [];
         const before = this.refused.length;
-        const body = this.attempt(() => {
-            for (const s of sf.statements) if ([K.ImportDeclaration, K.ExportDeclaration, K.ExportAssignment].includes(s.kind) || (s.modifiers ?? []).some((m: Node) => m.kind === K.ExportKeyword)) this.no(s, 'an ECMAScript module');
+        const body = this.attempt(() => { try {
+            for (const s of only(sf.statements)) if ([K.ImportDeclaration, K.ExportDeclaration, K.ExportAssignment].includes(s.kind) || (s.modifiers ?? []).some((m: Node) => m.kind === K.ExportKeyword)) this.no(s, 'an ECMAScript module');
             this.scopes = new Scopes(sf, (n, what) => { this.attempt(() => this.no(n, what)); });
             this.fn = this.scopes.module; this.frames = [{ fn: true, module: true, out: new Set() }];
             let head = '';
             for (const name of ['module', 'exports']) { const b = this.fn.scope.names.get(name)!; if (b.refs.length) head += this.start(b, `${name}.clone()`); }
             if (this.fn.scope.names.has(' this')) head += 'let this = exports.clone();\n';
-            return head + this.body(sf.statements, this.fn.scope);
-        });
+            return head + this.body(only(sf.statements), this.fn.scope);
+        } catch (e) { if (e instanceof Unsupported || this.refused.length === before) throw e; return ''; } });
         if (this.refused.length > before) return undefined;
         return `use js_value as js;\n\nthread_local! { static MODULE: js::Module = const { js::Module::new() }; }\n/// What \`require\` of this file gives.\npub fn exports() -> js::Completion { MODULE.with(|m| m.load(${quote(rel)}, body)) }\n\nfn body(module: &js::Value, exports: &js::Value) -> Result<(), js::Value> {\n${body}Ok(())\n}\n`;
     }
@@ -96,7 +96,8 @@ export class JsRustTranspiler {
     private write(id: Node, v: string): string {
         const b = this.scopes.refs.get(id);
         if (!b) { if (/^(undefined|NaN|Infinity|require)$/.test(id.text)) this.no(id, 'an assignment to this name'); this.global(id); return `js::global_put(${quote(id.text)}, ${v}, ${this.fn.strict})?;`; }
-        if (b.kind === 'const') return `{ let _ = ${v}; js::throw::<()>("TypeError", "Assignment to constant variable.")?; }`;
+        if (b.kind === 'self' && !this.fn.strict) return `let _ = ${v};`;
+        if (b.kind === 'const' || b.kind === 'self') return `{ let _ = ${v}; js::throw::<()>("TypeError", "Assignment to constant variable.")?; }`;
         const r = this.rust(b);
         return !b.cell ? `${r} = ${v};` : b.checked ? `${r}.write(${quote(b.name)}, ${v})?;` : `${r}.set(${v});`;
     }
@@ -120,11 +121,11 @@ export class JsRustTranspiler {
         const e = this.expr(n), b = e.k === 'place' ? this.scopes.refs.get(this.bare(n)) : undefined;
         if (!b) return this.ref(e);
         let changed = false;
-        const look = (x: Node): void => { if (this.scopes.refs.get(x) === b && b.refs.some(r => r.node === x && r.write)) changed = true; x.forEachChild((c: Node) => { if (!isFunction(c)) look(c); }); };
+        const look = (x: Node): void => { if (this.scopes.refs.get(x) === b && b.refs.some(r => r.node === x && r.write)) changed = true; x.forEachChild((c: Node) => { if (real(c) && !isFunction(c)) look(c); }); };
         later.forEach(look);
         return changed ? `&${e.c}.clone()` : `&${e.c}`;
     }
-    private bare(n: Node): Node { while (n.kind === K.ParenthesizedExpression) n = n.expression; return n; }
+    private bare(n: Node): Node { while (n.kind === K.ParenthesizedExpression || n.kind === K.AsExpression || n.kind === K.SatisfiesExpression) n = n.expression; return n; }
     private value(n: Node, name?: string): string { return this.own(this.expr(n, name)); }
     private test(n: Node): string { return this.asBool(this.expr(n)); }
     private asBool(e: Ex): string { return e.k === 'bool' ? e.c : `js::truthy(${this.ref(e)})`; }
@@ -137,11 +138,17 @@ export class JsRustTranspiler {
         if (n.kind === K.PrefixUnaryExpression) return n.operator === K.ExclamationToken && this.quiet(n.operand) || n.operand.kind === K.NumericLiteral;
         return n.kind === K.ObjectLiteralExpression && !n.properties.length;
     }
-    private text(n: Node): string { return /\\u\{?d[89a-f]/i.test(n.getText(this.sf)) ? (0, eval)(n.getText(this.sf)) : n.text; }
+    /** A literal's text, from the source: what TypeScript gives has no byte-order mark and no half of a character. */
+    private text(n: Node): string {
+        if (n.kind === K.StringLiteral || n.kind === K.NoSubstitutionTemplateLiteral) return (0, eval)(n.getText(this.sf));
+        if ([K.TemplateHead, K.TemplateMiddle, K.TemplateTail].includes(n.kind)) return (0, eval)(`\`${n.getText(this.sf).replace(/^[`}]/, '').replace(/(\$\{|`)$/, '')}\``);
+        return n.text;
+    }
     private string(s: string): string { return lone(s) ? `js::units(&[${[...Array(s.length).keys()].map(i => s.charCodeAt(i)).join(', ')}])` : `js::string(${quote(s)})`; }
     private key(name: Node): { c: string, plain?: string } {
         if (name.kind === K.ComputedPropertyName) return { c: `js::to_key(&${this.value(name.expression)})?` };
         if (name.kind === K.PrivateIdentifier) this.no(name, 'a private name');
+        if (name.kind === K.BigIntLiteral) this.no(name, 'a BigInt');
         const s = name.kind === K.NumericLiteral ? String(Number(name.text)) : this.text(name);
         if (lone(s)) this.no(name, 'a name that is half of a character');
         return { c: `js::key(${quote(s)})`, plain: s };
@@ -156,6 +163,7 @@ export class JsRustTranspiler {
     private expr(n: Node, name?: string): Ex {
         const own = (c: string): Ex => ({ c, k: 'own' });
         switch (n.kind) {
+        case K.AsExpression: case K.SatisfiesExpression: if (real(n.type)) this.no(n, 'a type'); return this.expr(n.expression, name);
         case K.ParenthesizedExpression: return this.expr(n.expression, name);
         case K.Identifier: return this.read(n);
         case K.ThisKeyword: return { c: 'this', k: 'place' };
@@ -166,9 +174,9 @@ export class JsRustTranspiler {
         case K.NullKeyword: return own('js::Value::Null');
         case K.RegularExpressionLiteral: { const t: string = n.getText(this.sf), i = t.lastIndexOf('/'); return own(`js::regexp(${quote(t.slice(1, i))}, ${quote(t.slice(i + 1))})?`); }
         case K.TemplateExpression: {
-            const parts = n.head.text ? [`js::JsString::from(${quote(n.head.text)})`] : [];
-            for (const s of n.templateSpans) { parts.push(`js::to_string(&${this.value(s.expression)})?`); if (s.literal.text) parts.push(`js::JsString::from(${quote(s.literal.text)})`); }
-            if (lone(n.getText(this.sf))) this.no(n, 'half of a character in a template');
+            const piece = (p: Node): string[] => { const t = this.text(p); if (lone(t)) this.no(n, 'half of a character in a template'); return t ? [`js::JsString::from(${quote(t)})`] : []; };
+            const parts = piece(n.head);
+            for (const s of n.templateSpans) parts.push(`js::to_string(&${this.value(s.expression)})?`, ...piece(s.literal));
             return own(`js::concat(&[${parts.join(', ')}])`);
         }
         case K.ArrayLiteralExpression:
@@ -201,7 +209,7 @@ export class JsRustTranspiler {
         const s = this.fn.strict;
         if (x.questionDotToken) this.no(x, 'delete through `?.`');
         if (x.kind === K.PropertyAccessExpression) return { c: `js::delete(${this.ref(this.expr(x.expression))}, &${this.key(x.name).c}, ${s})?`, k: 'own' };
-        if (x.kind === K.ElementAccessExpression) return { c: `js::delete(${this.before(x.expression, x.argumentExpression)}, &js::to_key(&${this.value(x.argumentExpression)})?, ${s})?`, k: 'own' };
+        if (x.kind === K.ElementAccessExpression) return { c: `js::delete_at(${this.before(x.expression, x.argumentExpression)}, &${this.value(x.argumentExpression)}, ${s})?`, k: 'own' };
         if (x.kind === K.Identifier) return this.no(x, 'delete of a variable');
         return { c: `{ ${this.value(x)}; true }`, k: 'bool' };
     }
@@ -227,8 +235,8 @@ export class JsRustTranspiler {
         return `${c}js::Value::Object(${o}) }`;
     }
     private accessor(o: string, k: string, p: Node, name?: string): string {
-        const get = p.kind === K.GetAccessor, f = this.closure(p, name === undefined ? '' : `${get ? 'get' : 'set'} ${name}`);
-        return `${o}.accessor(${k}, ${get ? `Some(${f}), None` : `None, Some(${f})`}, true);\n`;
+        const get = p.kind === K.GetAccessor, f = this.closure(p, `${get ? 'get' : 'set'} ${name}`, name === undefined ? `js::called("${get ? 'get' : 'set'}", &k)` : undefined);
+        return `${o}.accessor(${k === 'k' ? 'k.clone()' : k}, ${get ? `Some(${f}), None` : `None, Some(${f})`}, true);\n`;
     }
 
     private inChain(n: Node): boolean { return [K.PropertyAccessExpression, K.ElementAccessExpression, K.CallExpression].includes(n.kind) && (!!n.questionDotToken || this.inChain(n.expression)); }
@@ -263,6 +271,7 @@ export class JsRustTranspiler {
             return own(`js::call(${out ? this.ref(inner(f)) : this.before(f, ...args)}, &${UNDEFINED}, ${this.list(args)})?`);
         }
         const dot = member.kind === K.PropertyAccessExpression;
+        if (member !== f && this.inChain(member)) this.no(n, 'a call of `(a?.b)`');
         if (member.expression.kind === K.SuperKeyword) this.no(n, '`super`');
         const k = dot ? quote(this.key(member.name).plain!) : undefined;
         if (!n.questionDotToken && !member.questionDotToken && args.every(a => this.quiet(a)) && (dot || this.quiet(member.argumentExpression)))
@@ -305,7 +314,7 @@ export class JsRustTranspiler {
             const by = COMPOUND.get(op)!, x = this.bare(n.left);
             if ([K.AmpersandAmpersandToken, K.BarBarToken, K.QuestionQuestionToken].includes(by)) {
                 // the place is written only when its right side is worked out
-                if (x.kind === K.Identifier) { const test = by === K.AmpersandAmpersandToken ? 'js::truthy(&a)' : by === K.BarBarToken ? '!js::truthy(&a)' : 'a.is_nullish()'; return own(`{ let a = ${this.own(this.read(x))}; if ${test} { let now = ${this.value(n.right, x.text)}; ${this.write(x, 'now.clone()')} now } else { a } }`); }
+                if (x.kind === K.Identifier) { const test = by === K.AmpersandAmpersandToken ? 'js::truthy(&a)' : by === K.BarBarToken ? '!js::truthy(&a)' : 'a.is_nullish()'; return own(`{ let a = ${this.own(this.read(x))}; if ${test} { let now = ${this.value(n.right, n.left.kind === K.Identifier ? x.text : undefined)}; ${this.write(x, 'now.clone()')} now } else { a } }`); }
                 return this.no(n, 'a logical assignment to a property');
             }
             return own(this.change(x, old => ({ first: `let was = ${old.slice(1)}${old.endsWith('?') || /\)$/.test(old) ? '' : '.clone()'};`, now: `js::${BINARY.get(by)![0]}(&was, ${this.ref(this.expr(n.right))})?` })));
@@ -335,8 +344,8 @@ export class JsRustTranspiler {
     }
     /** `a = b`, as a value when one is asked for. */
     private assign(n: Node, wanted: boolean): string {
-        const x = this.bare(n.left), give = (set: (v: string) => string, v: string): string => wanted ? `{ let now = ${v}; ${set('now.clone()')} now }` : set(v);
-        if (x.kind === K.Identifier) return give(v => this.write(x, v), this.value(n.right, x.text));
+        const x = this.bare(n.left), called = n.left.kind === K.Identifier ? n.left.text : undefined, give = (set: (v: string) => string, v: string): string => wanted ? `{ let now = ${v}; ${set('now.clone()')} now }` : set(v);
+        if (x.kind === K.Identifier) return give(v => this.write(x, v), this.value(n.right, called));
         if (x.kind === K.ArrayLiteralExpression || x.kind === K.ObjectLiteralExpression) { const t = this.tmp('from'); return `{ let ${t} = ${this.value(n.right)}; ${this.take(x, t)} ${wanted ? t : ''} }`; }
         if (x.kind !== K.PropertyAccessExpression && x.kind !== K.ElementAccessExpression) return this.no(x, 'an assignment to this');
         if (x.expression.kind === K.SuperKeyword || this.inChain(x)) this.no(x, 'an assignment to this');
@@ -351,12 +360,13 @@ export class JsRustTranspiler {
     /** Put the parts of `from` where a pattern says, through `set` for a declared name. */
     private take(p: Node, from: string, declare?: (id: Node, v: string) => string): string {
         const put = (t: Node, v: string, dflt?: Node): string => {
-            const bare = this.bare(t), val = dflt ? `match ${v} { ${UNDEFINED} => ${this.value(dflt, bare.kind === K.Identifier ? bare.text : undefined)}, v => v }` : v;
+            const bare = this.bare(t), val = dflt ? `match ${v} { ${UNDEFINED} => ${this.value(dflt, t.kind === K.Identifier ? bare.text : undefined)}, v => v }` : v;
             if (bare.kind === K.Identifier) return declare ? declare(bare, val) : this.write(bare, val);
             if ([K.ObjectBindingPattern, K.ArrayBindingPattern, K.ObjectLiteralExpression, K.ArrayLiteralExpression].includes(bare.kind)) { const x = this.tmp('from'); return `let ${x} = ${val};\n${this.take(bare, x, declare)}`; }
-            if (bare.kind === K.PropertyAccessExpression) return `js::put${this.fn.strict ? '' : '_sloppy'}(${this.ref(this.expr(bare.expression))}, ${quote(this.key(bare.name).plain!)}, ${val})?;`;
-            if (bare.kind === K.ElementAccessExpression) return `js::put_at${this.fn.strict ? '' : '_sloppy'}(${this.ref(this.expr(bare.expression))}, &${this.value(bare.argumentExpression)}, ${val})?;`;
-            return this.no(t, 'a part of a pattern');
+            // where it goes is worked out before what goes there
+            const dot = bare.kind === K.PropertyAccessExpression, o = this.tmp('on');
+            if (!dot && bare.kind !== K.ElementAccessExpression || bare.expression.kind === K.SuperKeyword || this.inChain(bare)) return this.no(t, 'a part of a pattern');
+            return `{ let ${o} = ${this.value(bare.expression)}; ${dot ? '' : `let k = ${this.value(bare.argumentExpression)}; `}let v = ${val}; js::put${dot ? '' : '_at'}${this.fn.strict ? '' : '_sloppy'}(&${o}, ${dot ? quote(this.key(bare.name).plain!) : '&k'}, v)?; }`;
         };
         const split = (e: Node): [Node, Node | undefined] => e.kind === K.BindingElement ? [e.name, e.initializer] : e.kind === K.BinaryExpression && e.operatorToken.kind === K.EqualsToken ? [e.left, e.right] : [e, undefined];
         let c = '';
@@ -372,28 +382,27 @@ export class JsRustTranspiler {
             }
             return c;
         }
-        // an iterator that is left early is closed, so nothing in between may throw
-        const it = this.tmp('steps');
-        c += `let mut ${it} = js::iterate(&${from})?;\n`;
+        // the iterator is closed when the pattern is done with it, also when a part of the pattern throws
+        const it = this.tmp('steps'), outer = declare, made: string[] = [];
+        if (outer) declare = (id, v) => { const c = outer(id, v), m = /^let ((?:mut )?\S+) = /.exec(c); if (m) made.push(m[1]); return c; };
         for (const e of p.elements) {
             if (e.kind === K.OmittedExpression || e.kind === K.BindingElement && !e.name) { c += `${it}.take()?;\n`; continue; }
             if (e.dotDotDotToken || e.kind === K.SpreadElement) { c += `${put(e.name ?? e.expression, `${it}.rest()?`)}\n`; continue; }
             const [t, d] = split(e);
-            if (this.bare(t).kind !== K.Identifier || d && !this.quiet(d)) this.no(e, 'a part of an array pattern that could throw');
             c += `${put(t, `${it}.take()?`, d)}\n`;
         }
-        return `${c}${it}.close()?;\n`;
+        return `${made.length ? `let (${made.join(', ')},) = ` : ''}js::iterate(&${from})?.with(|${it}| {\n${c}Ok((${made.map(m => `${m.replace('mut ', '')}, `).join('')}))\n})?;\n`;
     }
 
     // ---- functions ---------------------------------------------------------------------------------------------------
 
     private closure(n: Node, name: string, named?: string): string {
-        const f = this.scopes.fns.get(n)!, was = [this.fn, this.frames, this.targets, this.labels, this.current] as const;
+        const f = this.scopes.fns.get(n)!, inner = bodyOf(n), was = [this.fn, this.frames, this.targets, this.labels, this.current] as const;
         const form = n.kind === K.FunctionDeclaration || n.kind === K.FunctionExpression ? 'Function' : n.kind === K.Constructor ? 'Class' : 'Method';
-        const length = (() => { const i = n.parameters.findIndex((p: Node) => p.initializer || p.dotDotDotToken); return i < 0 ? n.parameters.length : i; })();
+        const length = (() => { const i = only(n.parameters).findIndex((p: Node) => p.initializer || p.dotDotDotToken); return i < 0 ? only(n.parameters).length : i; })();
         [this.fn, this.frames, this.targets, this.labels, this.current] = [f, [{ fn: true, module: false, out: new Set() }], [], [], f.scope];
         let body: string;
-        try { body = this.head(n, f) + (n.body.kind === K.Block ? this.body(n.body.statements, f.scope) + (this.ends(n.body.statements) ? '' : `Ok(${UNDEFINED})\n`) : `Ok(${this.value(n.body)})\n`); }
+        try { body = this.head(n, f) + (inner.kind === K.Block ? this.body(only(inner.statements), f.scope) + (this.ends(inner.statements) ? '' : `Ok(${UNDEFINED})\n`) : `Ok(${this.value(inner)})\n`); }
         finally { [this.fn, this.frames, this.targets, this.labels, this.current] = was; }
         const takes = [...f.captures].map(b => this.rust(b)).sort().map(r => `let ${r} = ${r}.clone();`);
         const made = named ? `js::function_named(js::Form::${form}, &${named}, ${length}, move |cx| {\n${body}})` : `js::function(js::Form::${form}, ${quote(name)}, ${length}, move |cx| {\n${body}})`;
@@ -405,29 +414,33 @@ export class JsRustTranspiler {
         if (f.scope.names.has(' this')) c += `let this = ${f.strict ? 'cx.this.clone()' : 'cx.sloppy_this()'};\n`;
         if (f.scope.names.has(' newTarget')) c += 'let new_target = cx.new_target.clone();\n';
         for (const b of f.scope.names.values()) if (b.kind === 'self' && b.refs.length) c += `let ${this.rust(b)} = js::Value::Object(cx.callee.clone());\n`;
-        n.parameters.forEach((p: Node, i: number) => {
+        const args = (): string => !f.args ? '' : `let arguments = cx.arguments(${f.strict || !f.simple}, vec![${only(f.node.parameters).filter((p: Node) => f.scope.names.get(p.name.text)?.shared).map((p: Node) => `${this.rust(f.scope.names.get(p.name.text)!)}.clone()`).join(', ')}]);\n`;
+        if (!f.simple) c += args();
+        for (const b of f.scope.names.values()) if (b.kind === 'param' && b.checked) c += `let ${this.rust(b)} = js::Var::unset();\n`;
+        const make = (b: Binding, v: string): string => b.checked ? `${this.rust(b)}.set(${v});\n` : this.start(b, v);
+        only(n.parameters).forEach((p: Node, i: number) => {
             const v = p.dotDotDotToken ? `cx.rest(${i})` : p.initializer ? `match cx.arg(${i}) { ${UNDEFINED} => ${this.value(p.initializer, p.name.text)}, v => v }` : `cx.arg(${i})`;
             if (p.name.kind === K.Identifier) {
                 const b = f.scope.names.get(p.name.text)!;
                 // the last of two parameters with one name is the one the name stands for
                 if (b.decls.filter(d => d.node.kind === K.Parameter).at(-1)!.node !== p) { if (b.shared) this.no(p, 'two parameters with one name, and `arguments`'); return; }
-                if (b.refs.length || b.shared || b.decls.length > 1 || p.initializer) c += this.start(b, v);
-            } else { const t = this.tmp('from'); c += `let ${t} = ${v};\n${this.take(p.name, t, (id, v) => this.start(f.scope.names.get(id.text)!, v))}`; }
+                if (b.refs.length || b.shared || b.decls.length > 1 || p.initializer) c += make(b, v);
+            } else { const t = this.tmp('from'); c += `let ${t} = ${v};\n${this.take(p.name, t, (id, v) => make(f.scope.names.get(id.text)!, v))}`; }
         });
-        if (f.args) c += `let arguments = cx.arguments(${f.strict || !f.simple}, vec![${f.node.parameters.filter((p: Node) => f.scope.names.get(p.name.text)?.shared).map((p: Node) => `${this.rust(f.scope.names.get(p.name.text)!)}.clone()`).join(', ')}]);\n`;
+        if (f.simple) c += args();
         return c;
     }
     private classOf(n: Node, name: string): string {
-        const inner = this.scopes.scopes.get(n)!.names.get(n.name?.text), ctor = n.members.find((m: Node) => m.kind === K.Constructor && m.body);
+        const inner = this.scopes.scopes.get(n)!.names.get(n.name?.text), ctor = only(n.members).find((m: Node) => m.kind === K.Constructor);
         const self = inner?.refs.length ? this.rust(inner) : undefined;
         let c = `{ ${self ? `let ${self} = js::Var::unset();\n` : ''}let class = ${ctor ? this.closure(ctor, name) : `js::function(js::Form::Class, ${quote(name)}, 0, |_| Ok(${UNDEFINED}))`};\nlet proto = js::get(&class, "prototype")?;\n`;
         const was = this.fn; this.fn = { ...was, strict: true };
-        for (const m of n.members) {
+        for (const m of only(n.members)) {
             if (m === ctor || m.kind === K.SemicolonClassElement) continue;
             const on = (m.modifiers ?? []).some((x: Node) => x.kind === K.StaticKeyword) ? 'class' : 'proto', k = this.key(m.name);
             c += `let k = ${k.c};\n`;
-            if (m.kind === K.MethodDeclaration) c += `js::define_method(&${on}, k.clone(), ${this.closure(m, k.plain ?? '', k.plain === undefined ? 'k' : undefined)});\n`;
-            else { const get = m.kind === K.GetAccessor, f = this.closure(m, k.plain === undefined ? '' : `${get ? 'get' : 'set'} ${k.plain}`); c += `js::define_accessor(&${on}, k, ${get ? `Some(${f}), None` : `None, Some(${f})`});\n`; }
+            if (m.kind === K.MethodDeclaration) c += `js::define_method(&${on}, k.clone(), ${this.closure(m, k.plain ?? '', k.plain === undefined ? 'k' : undefined)})?;\n`;
+            else { const get = m.kind === K.GetAccessor, f = this.closure(m, `${get ? 'get' : 'set'} ${k.plain}`, k.plain === undefined ? `js::called("${get ? 'get' : 'set'}", &k)` : undefined); c += `js::define_accessor(&${on}, k.clone(), ${get ? `Some(${f}), None` : `None, Some(${f})`})?;\n`; }
         }
         this.fn = was;
         return `${c}${self ? `${self}.set(class.clone());\n` : ''}class }`;
@@ -453,7 +466,7 @@ export class JsRustTranspiler {
         for (const b of scope.names.values()) {
             if (b.kind === 'var') {
                 const first = b.decls[0], by = (r: Binding['refs'][0]) => { let f = r.fn, at = r.at; while (f !== scope.fn) { at = f.node.kind === K.FunctionDeclaration ? -1 : f.node.getStart(this.sf); f = f.parent!; } return at; };
-                if (first.top && first.node.name.kind === K.Identifier && b.refs.every(r => by(r) >= first.start) && b.decls.every(d => d.node.kind === K.VariableDeclaration)) inPlace.add(first.node);
+                if (first.top && first.node.name.kind === K.Identifier && b.refs.every(r => by(r) >= first.end) && b.decls.every(d => d.node.kind === K.VariableDeclaration)) inPlace.add(first.node);
                 else c += this.start({ ...b, refs: [{ write: true } as any] }, UNDEFINED);
             } else if (['let', 'const', 'class'].includes(b.kind) && b.checked) c += `let ${this.rust(b)} = js::Var::unset();\n`;
             else if (b.kind === 'function' && b.cell) c += `let ${this.rust(b)} = js::Var::new(${UNDEFINED});\n`;
@@ -471,7 +484,7 @@ export class JsRustTranspiler {
     private scopeOf(scope: Scope | undefined, name: string): Binding { for (let s = scope; s; s = s.parent ?? s.fn.outer) { const b = s.names.get(name); if (b) return b; } throw new Error(`no ${name}`); }
     private block(n: Node): string {
         if (n.kind !== K.Block) return this.attempt(() => this.statement(n)) + '\n';
-        return this.body(n.statements, this.scopes.scopes.get(n)!);
+        return this.body(only(n.statements), this.scopes.scopes.get(n)!);
     }
     private declareList(l: Node, scope: Scope): string {
         const lexical = l.flags & 7;
@@ -499,6 +512,7 @@ export class JsRustTranspiler {
         if (isAssignment(x) && BINARY.has(COMPOUND.get(x.operatorToken.kind)!) && x.left.kind === K.Identifier) return this.write(x.left, `js::${BINARY.get(COMPOUND.get(x.operatorToken.kind)!)![0]}(${this.before(x.left, x.right)}, ${this.ref(this.expr(x.right))})?`);
         if (x.kind === K.StringLiteral) return '';
         const e = this.expr(x);
+        if (e.k === 'place') return '';
         return `${/^(if|match|\{|')/.test(e.c) ? `let _ = ${e.c}` : e.c};`;
     }
 
@@ -584,7 +598,7 @@ export class JsRustTranspiler {
             // each turn has its own copy of a `let` that a function takes
             const fresh = [...scope.names.values()].filter(b => b.cell).map(b => `let ${this.rust(b)} = js::Var::new(${this.rust(b)}.get());\n`).join('');
             if (fresh && [...scope.names.values()].some(b => b.checked)) this.no(n, 'a loop variable that is read before it is made');
-            const l = this.loop('break', t => {
+            const l = (fresh ? [...scope.names.values()].filter(b => b.cell).map(b => `${this.rust(b)} = js::Var::new(${this.rust(b)}.get());\n`).join('') : '') + this.loop('break', t => {
                 const b = this.block(n.statement), more = n.incrementor ? `${this.statementOf(n.incrementor)}\n` : '';
                 if (fresh) { const carry = [...scope.names.values()].filter(b => b.cell).map(b => this.rust(b)); return `loop {\n${n.condition ? `if !${this.paren(this.condition(n.condition))} { break; }\n` : ''}${this.step(t, b)}${carry.map(r => `${r} = js::Var::new(${r}.get());\n`).join('')}${more}}`; }
                 return `${n.condition ? `while ${this.condition(n.condition)}` : 'loop'} {\n${this.step(t, b)}${more}}`;
@@ -617,11 +631,11 @@ export class JsRustTranspiler {
             const on = this.value(n.expression), all: Node[] = [...n.caseBlock.clauses], scope = this.scopes.scopes.get(n.caseBlock)!;
             return this.withScope(scope, () => {
                 const tests = all.map((c, i) => c.kind === K.CaseClause ? `if js::strict_equals(&on, &${this.value(c.expression)}) { ${i} }` : '').filter(Boolean), dflt = all.findIndex(c => c.kind !== K.CaseClause);
-                let c = this.body([], scope);
-                c += all.flatMap(x => [...x.statements]).filter(s => s.kind === K.FunctionDeclaration).length ? this.no(n, 'a function declared in a switch') : '';
+                let c = `let on = ${on};\n${this.body([], scope)}`;
+                c += all.flatMap(x => only(x.statements)).filter(s => s.kind === K.FunctionDeclaration).length ? this.no(n, 'a function declared in a switch') : '';
                 // a clause that does not leave goes on into the next
-                c += `let on = ${on};\nlet at = ${tests.length ? `${tests.join(' else ')} else { ${dflt < 0 ? all.length : dflt} }` : `${Math.max(dflt, 0)}`};\n`;
-                all.forEach((x, i) => { if (x.statements.length) c += `if at <= ${i} {\n${x.statements.map((s: Node) => this.attempt(() => `${this.comments(s)}${this.statement(s)}\n`)).join('')}}\n`; });
+                c += `let at = ${tests.length ? `${tests.join(' else ')} else { ${dflt < 0 ? all.length : dflt} }` : `${Math.max(dflt, 0)}`};\n`;
+                all.forEach((x, i) => { if (x.statements.length) c += `if at <= ${i} {\n${only(x.statements).map((s: Node) => this.attempt(() => `${this.comments(s)}${this.statement(s)}\n`)).join('')}}\n`; });
                 return `${t.used.has('loop') ? `'l${t.id}: ` : ''}{\n${c}}`;
             });
         } finally { this.targets.pop(); }

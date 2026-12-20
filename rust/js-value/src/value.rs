@@ -40,6 +40,8 @@ impl JsString {
         (from..(h.len() + 1).saturating_sub(n.len())).find(|&i| &h[i..i + n.len()] == n)
     }
 }
+/// For a person to read. Half of a character is shown as U+FFFD.
+impl std::fmt::Display for JsString { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(&String::from_utf16_lossy(&self.0)) } }
 impl From<&str> for JsString { fn from(s: &str) -> JsString { JsString(s.encode_utf16().collect()) } }
 impl From<String> for JsString { fn from(s: String) -> JsString { JsString::from(s.as_str()) } }
 impl From<Vec<u16>> for JsString { fn from(s: Vec<u16>) -> JsString { JsString(Rc::from(s)) } }

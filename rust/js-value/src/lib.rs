@@ -50,6 +50,8 @@ pub fn function(form: Form, name: &str, length: usize, body: impl Fn(&Call) -> C
 pub fn function_named(form: Form, name: &Key, length: usize, body: impl Fn(&Call) -> Completion + 'static) -> Value {
     Value::Object(Object::function(form, &name_of(name, ""), length, Rc::new(body)))
 }
+/// The name of `get [k]() {}`.
+pub fn called(before: &str, k: &Key) -> Key { Key::String(name_of(k, before)) }
 pub(crate) fn name_of(k: &Key, before: &str) -> JsString {
     let t = match k { Key::String(s) => s.clone(), Key::Symbol(s) => s.0.description.as_ref().map_or(JsString::from(""), |d| JsString::from(format!("[{}]", d.text()))) };
     if before.is_empty() { t } else { let mut u: Vec<u16> = format!("{before} ").encode_utf16().collect(); u.extend(t.units()); JsString::from(u) }
@@ -83,6 +85,8 @@ pub fn others(from: &Value, without: &[Key]) -> Completion { let o = object(); c
 fn nothing<T>(v: &Value, k: &Key, what: &str) -> Result<T, Value> {
     throw("TypeError", &format!("Cannot {what} properties of {} ({} '{}')", if matches!(v, Value::Null) { "null" } else { "undefined" }, if what == "read" { "reading" } else { "setting" }, k.text()))
 }
+/// A key for a message. An object is not asked for its text: there is nothing to look the key up in.
+fn shown_key(k: &Value) -> Key { if matches!(k, Value::Object(_)) { key("[object Object]") } else { to_key(k).unwrap_or(key("")) } }
 pub fn get_key(v: &Value, k: &Key) -> Completion {
     match v {
         Value::Object(o) => o.get(k, v),
@@ -104,7 +108,7 @@ pub fn get_at(v: &Value, k: &Value) -> Completion {
     if let (Value::Object(o), Value::Number(n)) = (v, k) {
         if let (Kind::Array(e), true) = (&o.0.kind, *n >= 0.0 && n.fract() == 0.0) { if let Some(Some(v)) = e.borrow().items.get(*n as usize) { return Ok(v.clone()); } }
     }
-    if v.is_nullish() { return nothing(v, &to_key(k)?, "read"); }
+    if v.is_nullish() { return nothing(v, &shown_key(k), "read"); }
     get_key(v, &to_key(k)?)
 }
 /// `v[k] = value` in code that is strict: a write that is not taken throws.
@@ -128,7 +132,9 @@ pub fn put(v: &Value, name: &'static str, value: Value) -> Result<(), Value> { p
 pub fn put_sloppy(v: &Value, name: &'static str, value: Value) -> Result<(), Value> { put_key(v, &key(name), value, false) }
 pub fn put_at(v: &Value, k: &Value, value: Value) -> Result<(), Value> { at_key(v, k)?; put_key(v, &to_key(k)?, value, true) }
 pub fn put_at_sloppy(v: &Value, k: &Value, value: Value) -> Result<(), Value> { at_key(v, k)?; put_key(v, &to_key(k)?, value, false) }
-fn at_key(v: &Value, k: &Value) -> Result<(), Value> { if v.is_nullish() { nothing(v, &to_key(k)?, "set") } else { Ok(()) } }
+fn at_key(v: &Value, k: &Value) -> Result<(), Value> { if v.is_nullish() { nothing(v, &shown_key(k), "set") } else { Ok(()) } }
+/// `delete v[k]`, where `v` is looked at before `k` becomes a name.
+pub fn delete_at(v: &Value, k: &Value, strict: bool) -> Completion { if v.is_nullish() { return throw("TypeError", "Cannot convert undefined or null to object"); } delete(v, &to_key(k)?, strict) }
 /// `delete v[k]`.
 pub fn delete(v: &Value, k: &Key, strict: bool) -> Completion {
     if v.is_nullish() { return throw("TypeError", "Cannot convert undefined or null to object"); }
@@ -343,6 +349,7 @@ impl Module {
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Module { Module(RefCell::new(None)) }
     pub fn load(&self, id: &'static str, body: fn(&Value, &Value) -> Result<(), Value>) -> Completion {
+        global(); // the language's own objects are there before any code runs
         let had = self.0.borrow().clone();
         if let Some(m) = had { return get(&m, "exports"); }
         let exports = Value::Object(object());
@@ -366,7 +373,11 @@ pub fn object_needed(v: &Value) -> Result<(), Value> {
     Ok(())
 }
 /// A method of a class, which is not listed.
-pub fn define_method(on: &Value, k: Key, f: Value) { if let Value::Object(o) = on { o.put_prop(k, Prop::hidden(f)); } }
-pub fn define_accessor(on: &Value, k: Key, get: Option<Value>, set: Option<Value>) { if let Value::Object(o) = on { o.accessor(k, get, set, false); } }
+pub fn define_method(on: &Value, k: Key, f: Value) -> Result<(), Value> { free(on, &k)?; if let Value::Object(o) = on { o.put_prop(k, Prop::hidden(f)); } Ok(()) }
+pub fn define_accessor(on: &Value, k: Key, get: Option<Value>, set: Option<Value>) -> Result<(), Value> { free(on, &k)?; if let Value::Object(o) = on { o.accessor(k, get, set, false); } Ok(()) }
+/// A class keeps its own `prototype`.
+fn free(on: &Value, k: &Key) -> Result<(), Value> {
+    match on.as_object().and_then(|o| o.own(k)) { Some(Prop::Data { configurable: false, .. } | Prop::Accessor { configurable: false, .. }) => throw("TypeError", &format!("Cannot redefine property: {}", k.text())), _ => Ok(()) }
+}
 /// `v[k] += x` reads `v` before it makes a name of `k`.
-pub fn object_of(v: &Value, k: &Value) -> Result<(), Value> { if v.is_nullish() { nothing(v, &to_key(k)?, "read") } else { Ok(()) } }
+pub fn object_of(v: &Value, k: &Value) -> Result<(), Value> { if v.is_nullish() { nothing(v, &shown_key(k), "read") } else { Ok(()) } }

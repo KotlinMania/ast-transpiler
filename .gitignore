@@ -8,3 +8,4 @@ tests/integration/cpp/test
 tests/integration/cpp/test.dSYM/
 tests/files/tmp-*
 *.orig
+/tmp/

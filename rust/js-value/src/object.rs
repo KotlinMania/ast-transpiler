@@ -33,7 +33,7 @@ pub enum Kind {
     Set(RefCell<Entries>),
     WeakMap(RefCell<Entries>),
     WeakSet(RefCell<Entries>),
-    Iterator(RefCell<Box<dyn FnMut() -> Result<Option<Value>, Value>>>),
+    Iterator(Box<dyn Fn() -> Result<Option<Value>, Value>>),
 }
 
 /// An array's elements. One with attributes of its own has no place here: the layer stops on it.
@@ -120,7 +120,7 @@ impl Call {
         o.put_prop(key("length"), Prop::hidden(Value::from(self.args.len())));
         o.put_prop(crate::realm::WellKnown::Iterator.key(), Prop::hidden(proto("Array").raw(&key("values"))));
         // a strict function's `callee` throws
-        let thrower = || Some(crate::realm::native("", 0, |_| throw("TypeError", "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")));
+        let thrower = || Some(crate::realm::thrower());
         o.put_prop(key("callee"), if strict { Prop::Accessor { get: thrower(), set: thrower(), enumerable: false, configurable: false } } else { Prop::hidden(Value::Object(self.callee.clone())) });
         Value::Object(o)
     }
@@ -157,8 +157,9 @@ impl Object {
         Object(Rc::new(ObjectData { kind, proto: RefCell::new(proto), props: RefCell::new(IndexMap::new()), extensible: Cell::new(true) }))
     }
     pub fn ordinary() -> Object { Object::new(Kind::Ordinary, Some(proto("Object"))) }
-    pub fn function(form: Form, name: &JsString, length: usize, body: Body) -> Object {
-        Object::new(Kind::Function(Function { body, form, name: name.clone(), length, settled: Cell::new(false), bound: None }), Some(proto("Function")))
+    pub fn function(form: Form, name: &JsString, length: usize, body: Body) -> Object { Object::function_from(form, name, length, body, proto("Function")) }
+    pub fn function_from(form: Form, name: &JsString, length: usize, body: Body, parent: Object) -> Object {
+        Object::new(Kind::Function(Function { body, form, name: name.clone(), length, settled: Cell::new(false), bound: None }), Some(parent))
     }
     pub fn bound(name: &JsString, length: usize, target: Object, body: Body) -> Object {
         let p = target.proto();
@@ -396,5 +397,8 @@ impl Object {
 }
 /// The layer keeps every place of an array, so one with millions of empty places is not for it.
 fn grow(items: &mut Vec<Option<Value>>, len: usize) { if len > items.len() + (1 << 25) { missing("an array with more than 2^25 empty places") } items.resize(len, None); }
-impl Object { pub(crate) fn forget(&self, k: &Key) { self.0.props.borrow_mut().shift_remove(k); } }
-impl ObjectData { pub(crate) fn missing(&self, k: &Key) -> Option<()> { matches!(self.props.borrow().get(k), Some(Prop::Missing(_))).then_some(()) } }
+impl Object {
+    pub(crate) fn forget(&self, k: &Key) { self.0.props.borrow_mut().shift_remove(k); }
+    /// JavaScript has this property and the layer does not.
+    pub(crate) fn lacks(&self, k: &Key) -> bool { matches!(self.0.props.borrow().get(k), Some(Prop::Missing(_))) }
+}

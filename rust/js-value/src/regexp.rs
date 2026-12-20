@@ -11,6 +11,9 @@ use std::rc::Rc;
 
 #[derive(Clone)]
 pub struct Pattern { regex: Rc<regress::Regex>, source: JsString, flags: JsString }
+/// What RegExp starts with, whatever a program puts in its place.
+fn own(name: &str) -> Value { OWN.with(|o| o.borrow().iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone())).expect("one of RegExp's own") }
+thread_local! { static OWN: RefCell<Vec<(&'static str, Value)>> = const { RefCell::new(vec![]) }; }
 thread_local! { static COMPILED: RefCell<HashMap<(JsString, JsString), Rc<regress::Regex>>> = RefCell::new(HashMap::new()); }
 
 fn compile(source: &JsString, flags: &JsString) -> Result<Pattern, Value> {
@@ -21,11 +24,32 @@ fn compile(source: &JsString, flags: &JsString) -> Result<Pattern, Value> {
     let unicode = f.contains(['u', 'v']);
     let known: String = f.chars().filter(|c| "imsuv".contains(*c)).collect();
     // without `u` a pattern is a run of units, as the text is
-    let points: Vec<u32> = if unicode { char::decode_utf16(source.units().iter().copied()).map(|r| r.map_or_else(|e| e.unpaired_surrogate() as u32, |c| c as u32)).collect() } else { source.units().iter().map(|&u| u as u32).collect() };
+    if unicode { known_escapes(source)?; }
+    let points: Vec<u32> = if unicode { char::decode_utf16(source.units().iter().copied()).map(|r| r.map_or_else(|e| e.unpaired_surrogate() as u32, |c| c as u32)).collect() } else { by_units(source) };
     match regress::Regex::from_unicode(points.into_iter(), known.as_str()) {
         Ok(r) => { let regex = Rc::new(r); COMPILED.with(|c| c.borrow_mut().insert(k.clone(), regex.clone())); Ok(Pattern { regex, source: k.0, flags: k.1 }) }
         Err(e) => throw("SyntaxError", &format!("Invalid regular expression: /{}/{f}: {e}", source.text())),
     }
+}
+/// With `u` or `v`, a backslash before a letter that means nothing is an error. `regress` takes `\A` and others.
+fn known_escapes(source: &JsString) -> Result<(), Value> {
+    let mut u = source.units().iter();
+    while let Some(c) = u.next() {
+        if *c != 92 { continue; }
+        if let Some(c) = u.next().and_then(|&c| char::from_u32(c as u32)) { if c.is_ascii_alphabetic() && !"bBcdDfknpPqrsStuvwWx".contains(c) { return throw("SyntaxError", &format!("Invalid regular expression: /{}/: Invalid escape", source.text())); } }
+    }
+    Ok(())
+}
+/// The pattern unit by unit, but for a group's name, which is made of whole characters.
+fn by_units(source: &JsString) -> Vec<u32> {
+    let (u, mut out, mut i, mut name) = (source.units(), vec![], 0, false);
+    while i < u.len() {
+        if name && (0xD800..0xDC00).contains(&u[i]) && u.get(i + 1).is_some_and(|c| (0xDC00..0xE000).contains(c)) { out.push(0x10000 + ((u[i] as u32 - 0xD800) << 10) + (u[i + 1] as u32 - 0xDC00)); i += 2; continue; }
+        if u[i] == 62 { name = false; }
+        if u[i] == 60 && (i >= 2 && u[i - 2..i] == [40, 63] && !matches!(u.get(i + 1), Some(33 | 61)) || i >= 2 && u[i - 2..i] == [92, 107]) { name = true; }
+        out.push(u[i] as u32); i += 1;
+    }
+    out
 }
 pub fn create_in(source: &JsString, flags: &JsString, on: Object) -> Completion {
     let o = Object::new(Kind::RegExp(RefCell::new(compile(source, flags)?)), Some(on));
@@ -72,9 +96,14 @@ fn literal(s: &JsString) -> JsString {
 }
 
 struct Found { at: usize, end: usize, groups: Vec<Option<(usize, usize)>>, names: Vec<(String, Option<(usize, usize)>)> }
+/// Inside a pair, a search with `u` starts at the pair.
+fn begin(p: &Pattern, s: &JsString, from: usize) -> usize {
+    let u = s.units();
+    if from > 0 && from < u.len() && (0xDC00..0xE000).contains(&u[from]) && (0xD800..0xDC00).contains(&u[from - 1]) && p.flags.units().iter().any(|c| matches!(c, 117 | 118)) { from - 1 } else { from }
+}
 fn search(p: &Pattern, s: &JsString, from: usize) -> Option<Found> {
     let unicode = p.flags.units().iter().any(|c| matches!(c, 117 | 118));
-    // inside a pair, a search with `u` starts at the pair
+    let from = begin(p, s, from);
     let m = if unicode { p.regex.find_from_utf16(s.units(), from).next() } else { p.regex.find_from_ucs2(s.units(), from).next() }?;
     let pair = |r: std::ops::Range<usize>| (r.start, r.end);
     let mut names: Vec<(String, Option<(usize, usize)>)> = vec![];
@@ -88,7 +117,7 @@ fn run(r: &Value, s: &JsString) -> Result<Option<Found>, Value> {
     let has = |c: u16| p.flags.units().contains(&c);
     let (global, sticky) = (has(103), has(121));
     let from = if global || sticky { last } else { 0.0 };
-    let found = if from > s.len() as f64 { None } else { search(&p, s, from as usize).filter(|f| !sticky || f.at == from as usize) };
+    let found = if from > s.len() as f64 { None } else { search(&p, s, from as usize).filter(|f| !sticky || f.at == begin(&p, s, from as usize)) };
     if global || sticky { put(r, "lastIndex", Value::from(found.as_ref().map_or(0, |f| f.end)))?; }
     Ok(found)
 }
@@ -115,7 +144,7 @@ fn exec(cx: &Call) -> Completion {
 fn step(r: &Value, s: &JsString) -> Result<Option<Found>, Value> {
     if r.as_object().is_none() { return throw("TypeError", &format!("Receiver is not an object: {}", shown(r))); }
     let f = get(r, "exec")?;
-    if f.is_callable() && !strict_equals(&f, &proto("RegExp").raw(&key("exec"))) { missing("a regular expression with an `exec` of its own"); }
+    if f.is_callable() && !strict_equals(&f, &own("exec")) { missing("a regular expression with an `exec` of its own"); }
     run(r, s)
 }
 /// Past an empty match: one place on, or a whole pair with `u`.
@@ -142,23 +171,26 @@ fn match_(cx: &Call) -> Completion {
     Ok(if !global { one } else if found.is_empty() { Value::Null } else { array(found) })
 }
 fn match_all(cx: &Call) -> Completion {
+    if cx.this.as_object().is_none() { return throw("TypeError", &format!("Receiver is not an object: {}", shown(&cx.this))); }
     let s = to_string(&cx.arg(0))?;
-    let flags = get(&cx.this, "flags")?;
-    let r = crate::construct(&own_constructor(&cx.this)?, vec![cx.this.clone(), flags.clone()])?;
+    let by = own_constructor(&cx.this)?;
+    let flags = Value::String(to_string(&get(&cx.this, "flags")?)?);
+    let r = crate::construct(&by, vec![cx.this.clone(), flags.clone()])?;
     put(&r, "lastIndex", Value::Number(to_length(&get(&cx.this, "lastIndex")?)?))?;
     let flags = to_string(&flags)?; let has = move |c: u16| flags.units().contains(&c);
-    let mut done = false;
+    let done = std::cell::Cell::new(false);
     Ok(iterator("RegExpStringIterator", move || {
-        if done { return Ok(None); }
-        let Some(f) = step(&r, &s)? else { done = true; return Ok(None) };
-        if !has(103) { done = true; }
+        if done.get() { return Ok(None); }
+        let Some(f) = step(&r, &s)? else { done.set(true); return Ok(None) };
+        if !has(103) { done.set(true); }
         else if f.at == f.end { let i = to_length(&get(&r, "lastIndex")?)? as usize; put(&r, "lastIndex", Value::from(after(&s, i, has(117) || has(118))))?; }
         result(&f, &s).map(Some)
     }))
 }
 fn own_constructor(r: &Value) -> Completion {
-    let c = get(r, "constructor")?; let plain = proto("RegExp").raw(&key("constructor"));
-    if c.is_undefined() || strict_equals(&c, &plain) { return Ok(plain); }
+    let c = get(r, "constructor")?; let plain = own("constructor");
+    if c.is_undefined() { return Ok(plain); }
+    if c.as_object().is_none() { return throw("TypeError", "The .constructor property is not an object"); }
     let s = get_key(&c, &crate::realm::WellKnown::Species.key())?;
     Ok(if s.is_nullish() { plain } else { s })
 }
@@ -219,8 +251,10 @@ fn search_(cx: &Call) -> Completion {
 }
 fn split(cx: &Call) -> Completion {
     let s = to_string(&cx.arg(0))?;
+    if cx.this.as_object().is_none() { return throw("TypeError", &format!("Receiver is not an object: {}", shown(&cx.this))); }
+    if !strict_equals(&get(&cx.this, "exec")?, &own("exec")) { missing("a regular expression with an `exec` of its own"); }
     let Some(p) = pattern(&cx.this) else { missing("split by something that is not a regular expression") };
-    if !strict_equals(&own_constructor(&cx.this)?, &proto("RegExp").raw(&key("constructor"))) { missing("a regular expression with a constructor of its own"); }
+    if !strict_equals(&own_constructor(&cx.this)?, &own("constructor")) { missing("a regular expression with a constructor of its own"); }
     let limit = if cx.arg(1).is_undefined() { u32::MAX } else { to_int32(&cx.arg(1))? as u32 } as usize;
     if limit == 0 { return Ok(array(vec![])); }
     if s.is_empty() { return Ok(array(if search(&p, &s, 0).is_some() { vec![] } else { vec![Value::String(s)] })); }
@@ -256,6 +290,7 @@ pub fn install(g: &Object) {
     methods(&p, &[("exec", 1, exec), ("test", 1, |cx| { let s = to_string(&cx.arg(0))?; Ok(Value::Bool(step(&cx.this, &s)?.is_some())) }),
         ("toString", 0, |cx| { if cx.this.as_object().is_none() { return throw("TypeError", "RegExp.prototype.toString requires that 'this' be a JSReceiver"); } let s = to_string(&get(&cx.this, "source")?)?; Ok(crate::concat(&[JsString::from("/"), s, JsString::from("/"), to_string(&get(&cx.this, "flags")?)?])) }),
         ("@@match", 1, match_), ("@@matchAll", 1, match_all), ("@@replace", 2, replace), ("@@search", 1, search_), ("@@split", 2, split)]);
+    OWN.with(|o| *o.borrow_mut() = vec![("exec", p.raw(&key("exec"))), ("constructor", Value::Object(c.clone()))]);
     getter(&p, "flags", flags);
     getter(&p, "source", |cx| if let Some(p) = pattern(&cx.this) { Ok(Value::String(literal(&p.source))) } else if cx.this.as_object().is_some_and(|o| o.same(&proto("RegExp"))) { Ok(Value::from("(?:)")) } else { throw("TypeError", &format!("RegExp.prototype.source getter called on non-RegExp object {}", shown(&cx.this))) });
     for (name, f) in [("hasIndices", (|cx| flag(cx, 100)) as fn(&Call) -> Completion), ("global", |cx| flag(cx, 103)), ("ignoreCase", |cx| flag(cx, 105)), ("multiline", |cx| flag(cx, 109)), ("dotAll", |cx| flag(cx, 115)), ("unicode", |cx| flag(cx, 117)), ("unicodeSets", |cx| flag(cx, 118)), ("sticky", |cx| flag(cx, 121))] { getter(&p, name, f); }

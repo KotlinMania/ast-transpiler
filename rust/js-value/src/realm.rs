@@ -19,6 +19,7 @@ thread_local! {
     static SYMBOLS: HashMap<WellKnown, Symbol> = WELL_KNOWN.iter().map(|(w, n)| (*w, Symbol(Rc::new(SymbolData { description: Some(JsString::from(format!("Symbol.{n}"))), registered: false })))).collect();
     static PROTOS: RefCell<HashMap<&'static str, Object>> = RefCell::new(HashMap::new());
     static GLOBAL: Object = build();
+    static THROWER: RefCell<Option<Object>> = const { RefCell::new(None) };
 }
 
 /// What JavaScript has and this crate does not. The program stops here, so that no package takes the path it would
@@ -32,12 +33,21 @@ pub fn proto(name: &'static str) -> Object {
     let parent = match name { "Object" => None, "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "EvalError" | "URIError" => Some(proto("Error")), "ArrayIterator" | "StringIterator" | "MapIterator" | "SetIterator" | "RegExpStringIterator" => Some(proto("Iterator")), _ => Some(proto("Object")) };
     let kind = match name {
         "Array" => Kind::Array(RefCell::default()), "String" => Kind::String(JsString::from("")), "Number" => Kind::Number(0.0), "Boolean" => Kind::Bool(false),
-        "Function" => { let f = Object::function(Form::Native, &JsString::from(""), 0, Rc::new(|_| Ok(Value::Undefined))); f.set_proto(parent); PROTOS.with(|p| p.borrow_mut().insert(name, f.clone())); return f; }
+        "Function" => { let f = Object::function_from(Form::Native, &JsString::from(""), 0, Rc::new(|_| Ok(Value::Undefined)), proto("Object")); PROTOS.with(|p| p.borrow_mut().insert(name, f.clone())); return f; }
         _ => Kind::Ordinary,
     };
     let o = Object::new(kind, parent);
     PROTOS.with(|p| p.borrow_mut().insert(name, o.clone()));
     o
+}
+/// %ThrowTypeError%: one function, which cannot be changed.
+pub fn thrower() -> Value {
+    Value::Object(THROWER.with(|t| t.borrow_mut().get_or_insert_with(|| {
+        let f = Object::function(Form::Native, &JsString::from(""), 0, Rc::new(|_| throw("TypeError", "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")));
+        for (k, v) in [("length", Value::Number(0.0)), ("name", Value::from(""))] { f.put_prop(key(k), Prop::fixed(v)); }
+        f.close(true);
+        f
+    }).clone()))
 }
 pub fn global() -> Value { GLOBAL.with(|g| Value::Object(g.clone())) }
 
@@ -98,12 +108,12 @@ fn find(g: &Object, path: &str) -> Option<Object> {
     let mut at = g.clone();
     for part in path.split('.').filter(|p| !p.is_empty()) {
         let k = Key::String(JsString::from(part));
-        if !at.has_raw(&k) { return None; }
+        if !at.has_raw(&k) || at.lacks(&k) { return None; }
         match at.raw(&k) { Value::Object(o) => at = o, _ => return None }
     }
     Some(at)
 }
 /// Say that a package runs without `names`, as it does in a host that does not have them: they read as `undefined`.
 pub fn without(names: &[&'static str]) {
-    GLOBAL.with(|g| for n in names { if matches!(g.0.missing(&key(n)), Some(())) { g.forget(&key(n)); } });
+    GLOBAL.with(|g| for n in names { if g.lacks(&key(n)) { g.forget(&key(n)); } });
 }

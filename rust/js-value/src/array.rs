@@ -1,6 +1,6 @@
 //! Array (ECMA-262, section 23.1).
 use crate::object::{Call, Desc, Kind, Object, Prop};
-use crate::realm::{constructor, getter, methods, proto, tagged, throw, WellKnown};
+use crate::realm::{constructor, getter, methods, missing, proto, tagged, throw, WellKnown};
 use crate::value::*;
 use crate::{array, call, construct, get_key};
 use std::cell::{Cell, RefCell};
@@ -89,6 +89,7 @@ fn from(cx: &Call) -> Completion {
 /// `this` as the array methods take it, and its length.
 fn this(cx: &Call) -> Result<(Object, f64), Value> { let o = to_object(&cx.this)?; let n = length(&o)?; Ok((o, n)) }
 fn at(cx: &Call) -> Completion { let (o, len) = this(cx)?; let i = to_integer(&cx.arg(0))?; let i = if i < 0.0 { len + i } else { i }; if i < 0.0 || i >= len { Ok(Value::Undefined) } else { item(&o, i) } }
+fn too_long(n: f64) -> Result<(), Value> { if n > 9007199254740991.0 { throw("TypeError", "Array length exceeds 2^53 - 1") } else { Ok(()) } }
 fn concat(cx: &Call) -> Completion {
     let o = to_object(&cx.this)?;
     let a = like(&o, 0.0)?;
@@ -97,10 +98,11 @@ fn concat(cx: &Call) -> Completion {
         let spread = match &v { Value::Object(_) => match get_key(&v, &WellKnown::IsConcatSpreadable.key())? { Value::Undefined => v.is_array(), s => truthy(&s) }, _ => false };
         if let (true, Value::Object(o)) = (spread, &v) {
             let len = length(o)?;
+            too_long(n + len)?;
             let mut i = 0.0;
             while i < len { if has(o, i) { create(&a, &index(n + i), item(o, i)?)?; } i += 1.0; }
             n += len;
-        } else { create(&a, &index(n), v)?; n += 1.0; }
+        } else { too_long(n + 1.0)?; create(&a, &index(n), v)?; n += 1.0; }
     }
     set_length(&a, n)?;
     Ok(Value::Object(a))
@@ -112,8 +114,8 @@ fn fill(cx: &Call) -> Completion {
     Ok(Value::Object(o))
 }
 /// Go through the array, forward or back, until `f` gives something.
-fn walk<T>(cx: &Call, back: bool, holes: bool, mut f: impl FnMut(&Object, Value, f64, Value) -> Result<Option<T>, Value>) -> Result<Option<T>, Value> {
-    let (o, len) = this(cx)?;
+fn walk<T>(cx: &Call, back: bool, holes: bool, f: impl FnMut(&Object, Value, f64, Value) -> Result<Option<T>, Value>) -> Result<Option<T>, Value> { let (o, len) = this(cx)?; walk_in(cx, o, len, back, holes, f) }
+fn walk_in<T>(cx: &Call, o: Object, len: f64, back: bool, holes: bool, mut f: impl FnMut(&Object, Value, f64, Value) -> Result<Option<T>, Value>) -> Result<Option<T>, Value> {
     let g = function(cx.arg(0))?;
     for n in 0..len as u64 {
         let i = if back { len - 1.0 - n as f64 } else { n as f64 };
@@ -132,16 +134,17 @@ fn for_each(cx: &Call) -> Completion { walk(cx, false, false, |_, _, _, _| Ok(No
 fn every(cx: &Call) -> Completion { Ok(Value::Bool(walk(cx, false, false, |_, _, _, r| Ok((!truthy(&r)).then_some(())))?.is_none())) }
 fn some(cx: &Call) -> Completion { Ok(Value::Bool(walk(cx, false, false, |_, _, _, r| Ok(truthy(&r).then_some(())))?.is_some())) }
 fn filter(cx: &Call) -> Completion {
+    let (o, len) = this(cx)?;
     function(cx.arg(0))?;
-    let a = like(&to_object(&cx.this)?, 0.0)?; let mut n = 0.0;
-    walk(cx, false, false, |_, v, _, r| { if truthy(&r) { create(&a, &index(n), v)?; n += 1.0; } Ok(None::<()>) })?;
+    let a = like(&o, 0.0)?; let mut n = 0.0;
+    walk_in(cx, o, len, false, false, |_, v, _, r| { if truthy(&r) { create(&a, &index(n), v)?; n += 1.0; } Ok(None::<()>) })?;
     Ok(Value::Object(a))
 }
 fn map(cx: &Call) -> Completion {
     let (o, len) = this(cx)?;
     function(cx.arg(0))?;
     let a = like(&o, len)?;
-    walk(cx, false, false, |_, _, i, r| { create(&a, &index(i), r)?; Ok(None::<()>) })?;
+    walk_in(cx, o, len, false, false, |_, _, i, r| { create(&a, &index(i), r)?; Ok(None::<()>) })?;
     Ok(Value::Object(a))
 }
 fn fold(cx: &Call, back: bool) -> Completion {
@@ -319,6 +322,7 @@ fn sort(cx: &Call) -> Completion {
     let f = cx.arg(0);
     if !f.is_undefined() && !f.is_callable() { return throw("TypeError", "The comparison function must be either a function or undefined"); }
     let (o, len) = this(cx)?;
+    if len < 2.0 { return Ok(Value::Object(o)); }
     let (mut all, mut i) = (vec![], 0.0);
     while i < len { if has(&o, i) { all.push(item(&o, i)?); } i += 1.0; }
     let held = all.len() as f64;
@@ -356,8 +360,9 @@ fn flat_map(cx: &Call) -> Completion {
 }
 
 /// An iterator object of the language: its steps, and the prototype that names it.
-pub fn iterator(kind: &'static str, next: impl FnMut() -> Result<Option<Value>, Value> + 'static) -> Value {
-    Value::Object(Object::new(Kind::Iterator(RefCell::new(Box::new(next))), Some(proto(kind))))
+/// A step may run code that asks for the next one, so nothing is held while it runs.
+pub fn iterator(kind: &'static str, next: impl Fn() -> Result<Option<Value>, Value> + 'static) -> Value {
+    Value::Object(Object::new(Kind::Iterator(Box::new(next)), Some(proto(kind))))
 }
 pub fn result(v: Option<Value>) -> Value {
     let done = v.is_none();
@@ -365,18 +370,18 @@ pub fn result(v: Option<Value>) -> Value {
 }
 fn next(cx: &Call) -> Completion {
     match cx.this.as_object().map(|o| &o.0.kind) {
-        Some(Kind::Iterator(f)) => { let mut f = f.borrow_mut(); let v = (*f)()?; Ok(result(v)) }
+        Some(Kind::Iterator(f)) => Ok(result(f()?)),
         _ => throw("TypeError", &format!("next method called on incompatible receiver {}", crate::shown(&cx.this))),
     }
 }
 fn walker(cx: &Call, f: fn(&Object, f64) -> Completion) -> Completion {
-    let (o, mut i) = (Some(to_object(&cx.this)?), 0.0);
-    let mut o = o;
+    let (o, at, done) = (to_object(&cx.this)?, Cell::new(0.0), Cell::new(false));
     Ok(iterator("ArrayIterator", move || {
-        let Some(on) = &o else { return Ok(None) };
-        if i >= length(on)? { o = None; return Ok(None); }
-        i += 1.0;
-        f(on, i - 1.0).map(Some)
+        if done.get() { return Ok(None); }
+        let i = at.get();
+        if i >= length(&o)? { done.set(true); return Ok(None); }
+        at.set(i + 1.0);
+        f(&o, i).map(Some)
     }))
 }
 fn values(cx: &Call) -> Completion { walker(cx, item) }
@@ -394,6 +399,8 @@ pub fn install(g: &Object) {
         ("filter", 1, filter), ("flat", 0, flat), ("flatMap", 1, flat_map), ("map", 1, map), ("every", 1, every), ("some", 1, some), ("reduce", 1, reduce), ("reduceRight", 1, reduce_right), ("toString", 0, text)]);
     p.put_prop(WellKnown::Iterator.key(), Prop::hidden(p.raw(&key("values"))));
     methods(&proto("Iterator"), &[("@@iterator", 0, |cx| Ok(cx.this.clone()))]);
+    let setter = Some(crate::realm::native("set [Symbol.toStringTag]", 1, |_| missing("an iterator's `Symbol.toStringTag` that is set")));
+    proto("Iterator").put_prop(WellKnown::ToStringTag.key(), Prop::Accessor { get: Some(crate::realm::native("get [Symbol.toStringTag]", 0, |_| Ok(Value::from("Iterator")))), set: setter, enumerable: false, configurable: true });
     for (kind, name) in [("ArrayIterator", "Array Iterator"), ("StringIterator", "String Iterator"), ("MapIterator", "Map Iterator"), ("SetIterator", "Set Iterator"), ("RegExpStringIterator", "RegExp String Iterator")] {
         methods(&proto(kind), &[("next", 0, next)]);
         tagged(&proto(kind), name);
