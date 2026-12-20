@@ -27,19 +27,26 @@ fn bind(cx: &Call) -> Completion {
     o.put_prop(key("length"), Prop::read_only(Value::Number(n)));
     Ok(Value::Object(o))
 }
-/// A function's source text. A translated function no longer has one.
+/// A function's source text. A translated function has one where the translation was told to keep it.
 fn text(cx: &Call) -> Completion {
     match cx.this.as_object().map(|o| &o.0.kind) {
+        Some(Kind::Function(f)) if f.bound.is_some() => Ok(Value::from("function () { [native code] }")),
+        Some(Kind::Function(f)) if f.text.get().is_some() => Ok(Value::from(f.text.get().unwrap_or_default())),
         Some(Kind::Function(f)) if f.is_native() => Ok(Value::from(format!("function {}() {{ [native code] }}", f.name().text()))),
         Some(Kind::Function(_)) => missing("the source text of a translated function"),
         _ => throw("TypeError", "Function.prototype.toString requires that 'this' be a Function"),
     }
 }
+/// What `apply` says of a value that is no function.
+pub(crate) fn not_applied(v: &Value) -> String {
+    let kind = match (v, type_of(v)) { (Value::Null, _) => "null".into(), (_, "object") => "an object".into(), (_, t) => format!("a {t}") };
+    format!("Function.prototype.apply was called on {}, which is {kind} and not a function", if let Value::String(s) = v { s.text() } else { crate::shown(v) })
+}
 pub fn install(g: &Object) {
     constructor(g, "Function", 1, |_| missing("the Function constructor, which compiles text"));
     let p = proto("Function");
     methods(&p, &[
-        ("apply", 2, |cx| call(&cx.this, &cx.arg(0), if cx.arg(1).is_nullish() { vec![] } else { if !cx.this.is_callable() { return throw("TypeError", "Function.prototype.apply was called on a value that is not a function"); } list(&cx.arg(1))? })),
+        ("apply", 2, |cx| call(&cx.this, &cx.arg(0), if cx.arg(1).is_nullish() { vec![] } else { if !cx.this.is_callable() { return throw("TypeError", &not_applied(&cx.this)); } list(&cx.arg(1))? })),
         ("bind", 1, bind), ("call", 1, |cx| call(&cx.this, &cx.arg(0), cx.args.iter().skip(1).cloned().collect())), ("toString", 0, text)]);
     p.put_prop(WellKnown::HasInstance.key(), Prop::fixed(native("[Symbol.hasInstance]", 1, |cx| Ok(Value::Bool(crate::ordinary_instance(&cx.this, &cx.arg(0))?)))));
 }

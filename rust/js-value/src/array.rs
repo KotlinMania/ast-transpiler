@@ -182,7 +182,7 @@ fn last_index_of(cx: &Call) -> Completion {
     Ok(Value::Number(-1.0))
 }
 thread_local! { static JOINING: RefCell<Vec<Object>> = const { RefCell::new(vec![]) }; }
-fn join(cx: &Call) -> Completion {
+pub fn join(cx: &Call) -> Completion {
     let (o, len) = this(cx)?;
     let sep = if cx.arg(0).is_undefined() { JsString::from(",") } else { to_string(&cx.arg(0))? };
     // an array inside itself is written as nothing
@@ -384,9 +384,9 @@ fn walker(cx: &Call, f: fn(&Object, f64) -> Completion) -> Completion {
         f(&o, i).map(Some)
     }))
 }
-fn values(cx: &Call) -> Completion { walker(cx, item) }
-fn keys(cx: &Call) -> Completion { walker(cx, |_, i| Ok(Value::Number(i))) }
-fn entries(cx: &Call) -> Completion { walker(cx, |o, i| Ok(array(vec![Value::Number(i), item(o, i)?]))) }
+pub fn values(cx: &Call) -> Completion { walker(cx, item) }
+pub fn keys(cx: &Call) -> Completion { walker(cx, |_, i| Ok(Value::Number(i))) }
+pub fn entries(cx: &Call) -> Completion { walker(cx, |o, i| Ok(array(vec![Value::Number(i), item(o, i)?]))) }
 
 pub fn install(g: &Object) {
     let c = constructor(g, "Array", 1, new);

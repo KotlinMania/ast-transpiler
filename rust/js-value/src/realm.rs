@@ -19,6 +19,7 @@ thread_local! {
     static SYMBOLS: HashMap<WellKnown, Symbol> = WELL_KNOWN.iter().map(|(w, n)| (*w, Symbol(Rc::new(SymbolData { description: Some(JsString::from(format!("Symbol.{n}"))), registered: false })))).collect();
     static PROTOS: RefCell<HashMap<&'static str, Object>> = RefCell::new(HashMap::new());
     static GLOBAL: Object = build();
+    static GONE: RefCell<Vec<&'static str>> = const { RefCell::new(vec![]) };
     static THROWER: RefCell<Option<Object>> = const { RefCell::new(None) };
 }
 
@@ -30,7 +31,7 @@ pub fn missing(name: &str) -> ! { panic!("js-value has no {name}") }
 pub fn proto(name: &'static str) -> Object {
     if let Some(o) = PROTOS.with(|p| p.borrow().get(name).cloned()) { return o; }
     // bare at first: `build` fills them in
-    let parent = match name { "Object" => None, "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "EvalError" | "URIError" => Some(proto("Error")), "ArrayIterator" | "StringIterator" | "MapIterator" | "SetIterator" | "RegExpStringIterator" => Some(proto("Iterator")), _ => Some(proto("Object")) };
+    let parent = match name { "Object" => None, "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "EvalError" | "URIError" => Some(proto("Error")), "ArrayIterator" | "StringIterator" | "MapIterator" | "SetIterator" | "RegExpStringIterator" => Some(proto("Iterator")), "Uint8Array" => Some(proto("TypedArray")), _ => Some(proto("Object")) };
     let kind = match name {
         "Array" => Kind::Array(RefCell::default()), "String" => Kind::String(JsString::from("")), "Number" => Kind::Number(0.0), "Boolean" => Kind::Bool(false),
         "Function" => { let f = Object::function_from(Form::Native, &JsString::from(""), 0, Rc::new(|_| Ok(Value::Undefined)), proto("Object")); PROTOS.with(|p| p.borrow_mut().insert(name, f.clone())); return f; }
@@ -93,6 +94,9 @@ fn build() -> Object {
     crate::json::install(&g);
     crate::regexp::install(&g);
     crate::collections::install(&g);
+    crate::date::install(&g);
+    crate::bytes::install(&g);
+    g.put_prop(key("eval"), Prop::hidden(native("eval", 1, |_| missing("eval, which compiles text"))));
     // every other name the language has
     for (path, names) in crate::names::NAMES {
         let Some(on) = find(&g, path) else { continue };
@@ -107,13 +111,16 @@ fn build() -> Object {
 fn find(g: &Object, path: &str) -> Option<Object> {
     let mut at = g.clone();
     for part in path.split('.').filter(|p| !p.is_empty()) {
+        if part == "%TypedArray%" { at = proto("TypedArray").raw(&key("constructor")).as_object()?.clone(); continue; }
         let k = Key::String(JsString::from(part));
         if !at.has_raw(&k) || at.lacks(&k) { return None; }
         match at.raw(&k) { Value::Object(o) => at = o, _ => return None }
     }
     Some(at)
 }
-/// Say that a package runs without `names`, as it does in a host that does not have them: they read as `undefined`.
+/// Say that a package runs without `names`, as it does in a host that does not have them: for the whole program a look
+/// for one finds nothing. Code that uses one without looking still stops on its name.
 pub fn without(names: &[&'static str]) {
-    GLOBAL.with(|g| for n in names { if g.lacks(&key(n)) { g.forget(&key(n)); } });
+    GLOBAL.with(|g| for n in names { if g.lacks(&key(n)) { g.forget(&key(n)); GONE.with(|all| all.borrow_mut().push(n)); } });
 }
+pub(crate) fn gone(name: &str) -> bool { GONE.with(|all| all.borrow().contains(&name)) }

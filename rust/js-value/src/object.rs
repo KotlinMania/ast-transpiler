@@ -1,5 +1,6 @@
 //! A JavaScript object: its properties, the chain it inherits from, and the operations the language defines on it
 //! (ECMA-262, sections 6.1.7 and 10).
+use crate::bytes::place;
 use crate::realm::{missing, proto, throw};
 use crate::value::*;
 use indexmap::IndexMap;
@@ -21,9 +22,12 @@ pub struct ObjectData {
 pub enum Kind {
     Ordinary,
     Array(RefCell<Elements>),
+    /// A Uint8Array.
+    Bytes(RefCell<Box<[u8]>>),
     Function(Function),
     Arguments(Vec<RefCell<Option<Var>>>),
     Error,
+    Date(Cell<f64>),
     Bool(bool),
     Number(f64),
     String(JsString),
@@ -95,7 +99,7 @@ impl Var {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Form { Function, Method, Class, Native, NativeConstructor }
 pub type Body = Rc<dyn Fn(&Call) -> Completion>;
-pub struct Function { pub body: Body, form: Form, name: JsString, length: usize, settled: Cell<bool>, pub bound: Option<Object> }
+pub struct Function { pub body: Body, form: Form, name: JsString, length: usize, settled: Cell<bool>, pub text: Cell<Option<&'static str>>, pub bound: Option<Object> }
 impl Function {
     pub fn constructs(&self) -> bool { self.bound.as_ref().map_or(matches!(self.form, Form::Function | Form::Class | Form::NativeConstructor), |b| Value::Object(b.clone()).is_constructor()) }
     pub fn is_class(&self) -> bool { self.form == Form::Class }
@@ -159,11 +163,11 @@ impl Object {
     pub fn ordinary() -> Object { Object::new(Kind::Ordinary, Some(proto("Object"))) }
     pub fn function(form: Form, name: &JsString, length: usize, body: Body) -> Object { Object::function_from(form, name, length, body, proto("Function")) }
     pub fn function_from(form: Form, name: &JsString, length: usize, body: Body, parent: Object) -> Object {
-        Object::new(Kind::Function(Function { body, form, name: name.clone(), length, settled: Cell::new(false), bound: None }), Some(parent))
+        Object::new(Kind::Function(Function { body, form, name: name.clone(), length, settled: Cell::new(false), text: Cell::new(None), bound: None }), Some(parent))
     }
     pub fn bound(name: &JsString, length: usize, target: Object, body: Body) -> Object {
         let p = target.proto();
-        Object::new(Kind::Function(Function { body, form: Form::Native, name: name.clone(), length, settled: Cell::new(false), bound: Some(target) }), p)
+        Object::new(Kind::Function(Function { body, form: Form::Native, name: name.clone(), length, settled: Cell::new(false), text: Cell::new(None), bound: Some(target) }), p)
     }
     pub fn same(&self, o: &Object) -> bool { Rc::ptr_eq(&self.0, &o.0) }
     pub fn proto(&self) -> Option<Object> { self.0.proto.borrow().clone() }
@@ -209,6 +213,7 @@ impl Object {
                 if let Some(i) = k.as_index() { return e.items.get(i).cloned().flatten().map(|value| Prop::Data { value, writable: !e.frozen, enumerable: true, configurable: !e.sealed }); }
                 if *k == key("length") { return Some(Prop::Data { value: Value::from(e.items.len()), writable: !e.fixed_length, enumerable: false, configurable: false }); }
             }
+            Kind::Bytes(b) => if let Some(at) = place(k) { return at.and_then(|i| b.borrow().get(i).map(|b| Prop::plain(Value::from(*b as usize)))); },
             Kind::String(s) => {
                 if let Some(i) = k.as_index() { if i < s.len() { return Some(Prop::Data { value: Value::String(s.slice(i, i + 1)), writable: false, enumerable: true, configurable: false }); } }
                 if *k == key("length") { return Some(Prop::fixed(Value::from(s.len()))); }
@@ -229,7 +234,7 @@ impl Object {
     }
     pub fn has(&self, k: &Key) -> bool {
         let mut at = Some(self.clone());
-        while let Some(o) = at { if o.own(k).is_some() { return true; } at = o.proto(); }
+        while let Some(o) = at { if o.own(k).is_some() { return true; } if o.ends_at(k) { return false; } at = o.proto(); }
         false
     }
     /// [[Get]].
@@ -240,6 +245,7 @@ impl Object {
                 Some(Prop::Data { value, .. }) => return Ok(value),
                 Some(Prop::Accessor { get: Some(g), .. }) => return crate::call(&g, this, vec![]),
                 Some(_) => return Ok(Value::Undefined),
+                None if o.ends_at(k) => return Ok(Value::Undefined),
                 None => at = o.proto(),
             }
         }
@@ -250,6 +256,12 @@ impl Object {
     pub fn set(&self, k: &Key, v: Value, this: &Value) -> Result<bool, Value> {
         let mut at = Some(self.clone());
         while let Some(o) = at {
+            if o.ends_at(k) {
+                if matches!(this, Value::Object(t) if t.same(&o)) { o.put_byte(k, &v)?; return Ok(true); }
+                if o.own(k).is_none() { return Ok(true); }
+            }
+            // a program may give the global object what the layer lacks
+            if o.lacks(k) && matches!(this, Value::Object(t) if t.same(&o)) && matches!(crate::global(), Value::Object(g) if g.same(&o)) { o.put_prop(k.clone(), Prop::hidden(v)); return Ok(true); }
             match o.own(k) {
                 Some(Prop::Data { writable: false, .. }) => return Ok(false),
                 Some(Prop::Data { .. }) => break,
@@ -270,6 +282,7 @@ impl Object {
         if !p.configurable() { return false; }
         match &self.0.kind {
             Kind::Array(e) => if let Some(i) = k.as_index() { e.borrow_mut().items[i] = None; return true; },
+            Kind::Bytes(_) => if place(k).is_some() { return false; },
             Kind::Arguments(vars) => if let Some(v) = k.as_index().and_then(|i| vars.get(i)) { *v.borrow_mut() = None; },
             _ => {}
         }
@@ -282,6 +295,7 @@ impl Object {
         let mut first: Vec<usize> = match &self.0.kind {
             Kind::Array(e) => e.borrow().items.iter().enumerate().filter(|(_, v)| v.is_some()).map(|(i, _)| i).collect(),
             Kind::String(s) => (0..s.len()).collect(),
+            Kind::Bytes(b) => (0..b.borrow().len()).collect(),
             _ => vec![],
         };
         let props = self.0.props.borrow();
@@ -302,6 +316,11 @@ impl Object {
             if let Some(i) = k.as_index() { return Ok(self.define_element(e, i, d)); }
             if *k == key("length") { return self.define_length(e, d); }
         }
+        if self.ends_at(k) {
+            if self.own(k).is_none() || d.is_accessor() || [d.configurable, d.enumerable, d.writable].contains(&Some(false)) { return Ok(false); }
+            if let Some(v) = &d.value { self.put_byte(k, v)?; }
+            return Ok(true);
+        }
         let old = self.own(k);
         let Some(old) = old else {
             if !self.0.extensible.get() { return Ok(false); }
@@ -319,6 +338,13 @@ impl Object {
         }
         self.0.props.borrow_mut().insert(k.clone(), new);
         Ok(true)
+    }
+    /// Whether a byte array answers for `k` alone, without what it inherits from.
+    fn ends_at(&self, k: &Key) -> bool { matches!(self.0.kind, Kind::Bytes(_)) && place(k).is_some() }
+    fn put_byte(&self, k: &Key, v: &Value) -> Result<(), Value> {
+        let v = crate::bytes::byte(v)?;
+        if let (Kind::Bytes(b), Some(Some(i))) = (&self.0.kind, place(k)) { if let Some(b) = b.borrow_mut().get_mut(i) { *b = v; } }
+        Ok(())
     }
     fn fresh(d: Desc) -> Prop {
         let (enumerable, configurable) = (d.enumerable.unwrap_or(false), d.configurable.unwrap_or(false));
@@ -381,6 +407,7 @@ impl Object {
     }
     /// Object.seal and Object.freeze.
     pub fn close(&self, freeze: bool) {
+        if let Kind::Bytes(_) = &self.0.kind { missing("a Uint8Array that is sealed or frozen"); }
         self.prevent_extensions();
         if let Kind::Array(e) = &self.0.kind { let mut e = e.borrow_mut(); e.sealed = true; e.frozen |= freeze; e.fixed_length |= freeze; }
         for (k, p) in self.0.props.borrow_mut().iter_mut() {

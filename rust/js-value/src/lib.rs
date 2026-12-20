@@ -5,6 +5,7 @@
 //! does not stops the program and says its name (`realm::missing`); it never reads as `undefined`.
 #![allow(clippy::mutable_key_type)]
 mod array;
+mod bytes;
 mod collections;
 mod error;
 mod function;
@@ -14,6 +15,7 @@ mod names;
 mod number;
 pub mod object;
 mod object_builtins;
+pub mod date;
 pub mod realm;
 mod regexp;
 mod string;
@@ -46,6 +48,8 @@ pub fn object() -> Object { Object::ordinary() }
 pub fn function(form: Form, name: &str, length: usize, body: impl Fn(&Call) -> Completion + 'static) -> Value {
     Value::Object(Object::function(form, &JsString::from(name), length, Rc::new(body)))
 }
+/// The function with its source text.
+pub fn with_text(f: Value, text: &'static str) -> Value { if let Some(Kind::Function(data)) = f.as_object().map(|o| &o.0.kind) { data.text.set(Some(text)); } f }
 /// A function whose name is worked out while the program runs: `{ [key]: function () {} }`.
 pub fn function_named(form: Form, name: &Key, length: usize, body: impl Fn(&Call) -> Completion + 'static) -> Value {
     Value::Object(Object::function(form, &name_of(name, ""), length, Rc::new(body)))
@@ -123,11 +127,10 @@ pub fn put_key(v: &Value, k: &Key, value: Value, strict: bool) -> Result<(), Val
     let o = to_object(v)?;
     match o.own(k) {
         None if !o.has(k) => throw("TypeError", &format!("Cannot add property {}, object is not extensible", k.text())),
-        Some(Prop::Accessor { .. }) | None if !matches!(o.own(k), Some(Prop::Data { .. })) => throw("TypeError", &format!("Cannot set property {} of {} which has only a getter", k.text(), tag(v)?)),
-        _ => throw("TypeError", &format!("Cannot assign to read only property '{}' of object '{}'", k.text(), if v.is_array() { "[object Array]".into() } else { tag(v)? })),
+        Some(Prop::Accessor { .. }) | None if !matches!(o.own(k), Some(Prop::Data { .. })) => throw("TypeError", &format!("Cannot set property {} of {} which has only a getter", k.text(), shown(v))),
+        _ => throw("TypeError", &format!("Cannot assign to read only property '{}' of {} '{}'", k.text(), type_of(v), shown(v))),
     }
 }
-fn tag(v: &Value) -> Result<String, Value> { Ok(to_string(&object_builtins::to_string_tag(v)?)?.text()) }
 pub fn put(v: &Value, name: &'static str, value: Value) -> Result<(), Value> { put_key(v, &key(name), value, true) }
 pub fn put_sloppy(v: &Value, name: &'static str, value: Value) -> Result<(), Value> { put_key(v, &key(name), value, false) }
 pub fn put_at(v: &Value, k: &Value, value: Value) -> Result<(), Value> { at_key(v, k)?; put_key(v, &to_key(k)?, value, true) }
@@ -139,19 +142,30 @@ pub fn delete_at(v: &Value, k: &Value, strict: bool) -> Completion { if v.is_nul
 pub fn delete(v: &Value, k: &Key, strict: bool) -> Completion {
     if v.is_nullish() { return throw("TypeError", "Cannot convert undefined or null to object"); }
     let gone = to_object(v)?.delete(k);
-    if !gone && strict { return throw("TypeError", &format!("Cannot delete property '{}' of {}", k.text(), tag(v)?)); }
+    if !gone && strict { return throw("TypeError", &format!("Cannot delete property '{}' of {}", k.text(), shown(v))); }
     Ok(Value::Bool(gone))
 }
 /// `k in v`.
 pub fn has(k: &Value, v: &Value) -> Result<bool, Value> {
     match v { Value::Object(o) => Ok(o.has(&to_key(k)?)), _ => throw("TypeError", &format!("Cannot use 'in' operator to search for '{}' in {}", to_key(k)?.text(), shown(v))) }
 }
+/// An object as V8 shows it in a message, which calls none of the program's code: a function by its text, an object that
+/// keeps `Object.prototype.toString` by its constructor, and any other by its kind.
+fn shown_object(o: &Object) -> String {
+    if let Kind::Function(f) = &o.0.kind { return f.text.get().map_or_else(|| if f.is_native() { format!("function {}() {{ [native code] }}", f.name().text()) } else { "function".into() }, String::from); }
+    let held = |k: Key| { let mut at = Some(o.clone()); while let Some(x) = at { if x.has_raw(&k) { return x.raw(&k); } at = x.proto(); } Value::Undefined };
+    if strict_equals(&held(key("toString")), &proto("Object").raw(&key("toString"))) {
+        if let Some(Kind::Function(f)) = held(key("constructor")).as_object().map(|c| &c.0.kind) { if f.name().len() > 0 { return format!("#<{}>", f.name().text()); } }
+    }
+    let kind = match &o.0.kind { Kind::Array(_) => "Array", Kind::Arguments(_) => "Arguments", Kind::Error => "Error", Kind::Date(_) => "Date", Kind::Bool(_) => "Boolean", Kind::Number(_) => "Number", Kind::String(_) => "String", Kind::RegExp(_) => "RegExp", _ => "Object" };
+    format!("[object {}]", if let Value::String(s) = held(WellKnown::ToStringTag.key()) { s.text() } else { kind.into() })
+}
 /// A value as an error message shows it.
-pub(crate) fn shown(v: &Value) -> String {
+pub fn shown(v: &Value) -> String {
     match v {
         Value::String(s) => format!("\"{}\"", s.text()),
         Value::Symbol(s) => Key::Symbol(s.clone()).text(),
-        Value::Object(o) => match &o.0.kind { Kind::Function(_) => "function".into(), Kind::Array(_) => "[object Array]".into(), _ => "#<Object>".into() },
+        Value::Object(o) => shown_object(o),
         _ => to_string(v).map(|s| s.text()).unwrap_or_default(),
     }
 }
@@ -175,15 +189,21 @@ pub fn call(f: &Value, this: &Value, args: Vec<Value>) -> Completion {
         _ => throw("TypeError", &format!("{} is not a function", shown(f))),
     }
 }
-/// `v.name(args)`.
-pub fn method(v: &Value, name: &'static str, args: Vec<Value>) -> Completion {
-    let f = get(v, name)?;
-    if !f.is_callable() { return throw("TypeError", &format!("{name} is not a function")); }
-    call(&f, v, args)
+/// `f(args)`, where the program writes `said` for `f`.
+pub fn call_it(said: &str, f: &Value, args: Vec<Value>) -> Completion { call_on(said, f, &Value::Undefined, args) }
+pub fn call_on(said: &str, f: &Value, this: &Value, args: Vec<Value>) -> Completion {
+    if !f.is_callable() { return throw("TypeError", &format!("{said} is not a function")); }
+    call(f, this, args)
 }
+/// `v.name(args)`, where `said` is what the program writes, and the name is its last part.
+pub fn method(v: &Value, said: &'static str, args: Vec<Value>) -> Completion { call_on(said, &get(v, said.rsplit('.').next().unwrap_or(said))?, v, args) }
 /// `v[k](args)`.
-pub fn method_at(v: &Value, k: &Value, args: Vec<Value>) -> Completion { call(&get_at(v, k)?, v, args) }
-/// `new f(args)`.
+pub fn method_at(v: &Value, k: &Value, said: &str, args: Vec<Value>) -> Completion { call_on(said, &get_at(v, k)?, v, args) }
+/// `new f(args)`, where the program writes `said` for `f`.
+pub fn make(said: &str, f: &Value, args: Vec<Value>) -> Completion {
+    if !f.is_constructor() { return throw("TypeError", &format!("{said} is not a constructor")); }
+    construct(f, args)
+}
 pub fn construct(f: &Value, args: Vec<Value>) -> Completion { construct_as(f, args, f) }
 pub fn construct_as(f: &Value, args: Vec<Value>, new_target: &Value) -> Completion {
     if !f.is_constructor() { return throw("TypeError", &format!("{} is not a constructor", shown(f))); }
@@ -330,7 +350,7 @@ impl Iterator for Names {
 
 pub fn global_get(name: &'static str) -> Completion {
     let Value::Object(g) = global() else { unreachable!("the global object") };
-    if !g.has(&key(name)) { return throw("ReferenceError", &format!("{name} is not defined")); }
+    if !g.has(&key(name)) { if realm::gone(name) { realm::missing(name) } return throw("ReferenceError", &format!("{name} is not defined")); }
     g.at(name)
 }
 pub fn global_type(name: &'static str) -> Result<&'static str, Value> { Ok(type_of(&get(&global(), name)?)) }

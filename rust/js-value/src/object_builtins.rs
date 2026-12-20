@@ -9,7 +9,7 @@ use crate::{array, call, construct_as, object};
 pub fn to_string_tag(v: &Value) -> Completion {
     let o = match v { Value::Undefined => return Ok(Value::from("[object Undefined]")), Value::Null => return Ok(Value::from("[object Null]")), _ => to_object(v)? };
     let own = match &o.0.kind {
-        Kind::Array(_) => "Array", Kind::Arguments(_) => "Arguments", Kind::Function(_) => "Function", Kind::Error => "Error", Kind::Bool(_) => "Boolean",
+        Kind::Array(_) => "Array", Kind::Arguments(_) => "Arguments", Kind::Function(_) => "Function", Kind::Error => "Error", Kind::Date(_) => "Date", Kind::Bool(_) => "Boolean",
         Kind::Number(_) => "Number", Kind::String(_) => "String", Kind::RegExp(_) => "RegExp", _ => "Object",
     };
     Ok(match o.get(&WellKnown::ToStringTag.key(), v)? { Value::String(s) => Value::from(format!("[object {}]", s.text())), _ => Value::from(format!("[object {own}]")) })
@@ -121,7 +121,7 @@ pub fn install(g: &Object) {
         ("toString", 0, |cx| to_string_tag(&cx.this)), ("valueOf", 0, |cx| to_object(&cx.this).map(Value::Object)), ("toLocaleString", 0, |cx| crate::method(&cx.this, "toString", vec![]))]);
     let get = native("get __proto__", 0, |cx| Ok(Value::from(to_object(&cx.this)?.proto())));
     let set = native("set __proto__", 1, |cx| {
-        if cx.this.is_nullish() { return throw("TypeError", "Object.prototype.__proto__ called on null or undefined"); }
+        if cx.this.is_nullish() { return throw("TypeError", "set Object.prototype.__proto__ called on null or undefined"); }
         let p = match cx.arg(0) { Value::Object(o) => Some(o), Value::Null => None, _ => return Ok(Value::Undefined) };
         if let Value::Object(o) = &cx.this { if !o.set_proto(p) { return throw("TypeError", "Cyclic __proto__ value"); } }
         Ok(Value::Undefined)
@@ -132,7 +132,7 @@ pub fn install(g: &Object) {
     g.put_prop(key("Reflect"), Prop::hidden(Value::Object(r.clone())));
     tagged(&r, "Reflect");
     methods(&r, &[
-        ("apply", 3, |cx| { let f = cx.arg(0); if !f.is_callable() { return throw("TypeError", &format!("{} is not a function", crate::shown(&f))); } call(&f, &cx.arg(1), crate::function::list(&cx.arg(2))?) }),
+        ("apply", 3, |cx| { let f = cx.arg(0); if !f.is_callable() { return throw("TypeError", &crate::function::not_applied(&f)); } call(&f, &cx.arg(1), crate::function::list(&cx.arg(2))?) }),
         ("construct", 2, |cx| {
             let target = if cx.args.len() > 2 { cx.arg(2) } else { cx.arg(0) };
             for f in [&cx.arg(0), &target] { if !f.is_constructor() { return throw("TypeError", &format!("{} is not a constructor", crate::shown(f))); } }

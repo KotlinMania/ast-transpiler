@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 fn entries<'a>(cx: &'a Call, kind: &str) -> Result<&'a RefCell<Entries>, Value> {
     match (cx.this.as_object().map(|o| &o.0.kind), kind) {
         (Some(Kind::Map(e)), "Map") | (Some(Kind::Set(e)), "Set") | (Some(Kind::WeakMap(e)), "WeakMap") | (Some(Kind::WeakSet(e)), "WeakSet") => Ok(e),
-        _ => throw("TypeError", &format!("Method {kind}.prototype method called on incompatible receiver {}", shown(&cx.this))),
+        _ => throw("TypeError", &format!("Method {kind}.prototype.{} called on incompatible receiver {}", crate::get(&Value::Object(cx.callee.clone()), "name").map_or(String::new(), |n| shown(&n).replace('"', "")), shown(&cx.this))),
     }
 }
 fn new(cx: &Call, name: &'static str, kind: Kind, add: &'static str) -> Completion {

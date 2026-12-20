@@ -5,6 +5,7 @@
 //        [--also a.js,...] files to take in beside those the package's entry reaches
 //        [--only] just the files in --also, for a package with no entry
 //        [--without name,...] names of the language or of Node that the package does without, as it does in a host that has fewer
+//        [--text] keep the source text of each function, for a package that asks for one (`f.toString()`)
 //
 // Every refusal is printed with its file and line. The exit code is 1 when anything was refused; nothing is written then.
 import * as fs from 'fs';
@@ -16,7 +17,7 @@ import { JsRustTranspiler } from './src/jsRustTranspiler.js';
 import { Unsupported, moduleOf } from './src/typedRustTranspiler.js';
 
 const argv = process.argv.slice(2), opt = new Map<string, string>(), pos: string[] = [];
-for (let i = 0; i < argv.length; i++) if (argv[i] === '--only') opt.set('only', 'yes'); else if (argv[i].startsWith('--')) opt.set(argv[i].slice(2), argv[++i]); else pos.push(argv[i]);
+for (let i = 0; i < argv.length; i++) if (argv[i] === '--only' || argv[i] === '--text') opt.set(argv[i].slice(2), 'yes'); else if (argv[i].startsWith('--')) opt.set(argv[i].slice(2), argv[++i]); else pos.push(argv[i]);
 const [src, out] = pos.map(p => path.resolve(p)), name = opt.get('name')!;
 if (!src || !out || !name) { console.error('usage: tsx run-js.ts <package folder> <crate folder> --name <crate> [--packages <folder>]'); process.exit(2); }
 const list = (k: string): string[] => (opt.get(k) ?? '').split(',').filter(Boolean);
@@ -38,10 +39,13 @@ const folder = (pkg: string): string | undefined => {
 const found = new Map<string, string>(), queue: string[] = [], deps = new Set<string>();
 const resolve = (rel: string, ask: string): string | undefined => {
     if (ask.startsWith('.')) { const p = file(path.resolve(src, path.dirname(rel), ask)); if (!p) return undefined; const r = path.relative(src, p); take(r); return `crate::${place(r)}`; }
-    if (builtinModules.includes(ask.replace(/^node:/, ''))) return undefined;
-    const parts = ask.split('/'), pkg = parts.splice(0, ask.startsWith('@') ? 2 : 1).join('/'), dir = folder(pkg);
+    const parts = ask.split('/'), pkg = parts.splice(0, ask.startsWith('@') ? 2 : 1).join('/'), inside = path.join(src, 'node_modules', pkg), own = fs.existsSync(inside);
+    if (!own && builtinModules.includes(ask.replace(/^node:/, ''))) return undefined;
+    const dir = own ? inside : folder(pkg);
     const p = dir && (parts.length ? file(path.join(dir, manifest(dir).exports?.[`./${parts.join('/')}`] ? pick(manifest(dir).exports[`./${parts.join('/')}`])! : parts.join('/'))) : entry(dir));
     if (!p) return undefined;
+    // a package it brings along is part of the same crate
+    if (own) { const r = path.relative(src, p); take(r); return `crate::${place(r)}`; }
     deps.add(pkg);
     return `${crateOf(pkg).replace(/-/g, '_')}::${parts.length ? place(path.relative(dir!, p), dir!) : place(path.relative(dir!, p), dir!)}`;
 };
@@ -51,8 +55,10 @@ function take(rel: string): void { if (!found.has(rel)) { found.set(rel, ''); qu
 
 const first = opt.has('only') ? undefined : entry(src);
 if (first) take(path.relative(src, first));
+// what else the package lets others ask for by name
+if (!opt.has('only')) for (const v of Object.values(typeof manifest(src).exports === 'object' ? manifest(src).exports : {})) { const p = file(path.join(src, pick(v) ?? '')); if (p?.endsWith('.js')) take(path.relative(src, p)); }
 for (const f of list('also')) take(f);
-const api = new API({ cwd: src }), t = new JsRustTranspiler(resolve);
+const api = new API({ cwd: src }), t = new JsRustTranspiler(resolve, opt.has('text'));
 let lines = 0;
 const spelled = (rel: string): string => place(rel).replace(/r#/g, '').split('::').join('/');
 const extra = new Map<string, string>();
@@ -78,7 +84,7 @@ if (t.refused.length) process.exit(1);
 
 const write = (p: string, s: string) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, s); };
 fs.rmSync(path.join(out, 'src'), { recursive: true, force: true });
-for (const [r, code] of found) write(path.join(out, 'src', `${spelled(r)}.rs`), without.length && r === path.relative(src, first ?? '') ? code.replace(/(fn body\(.*\n)/, `$1js::realm::without(&[${without.map(n => `"${n}"`).join(', ')}]);\n`) : code);
+for (const [r, code] of found) write(path.join(out, 'src', `${spelled(r)}.rs`), without.length && r === (first ? path.relative(src, first) : list('also')[0]) ? code.replace(/(fn body\(.*\n)/, `$1js::realm::without(&[${without.map(n => `"${n}"`).join(', ')}]);\n`) : code);
 for (const [p, text] of extra) write(path.join(out, 'src', p), text);
 type Tree = Map<string, Tree>;
 const tree: Tree = new Map();

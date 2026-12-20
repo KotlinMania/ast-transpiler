@@ -1,7 +1,7 @@
 // Run the official JavaScript conformance tests (https://github.com/tc39/test262) through src/jsRustTranspiler.ts and
 // rust/js-value, and count what comes out.
 //
-// usage: tsx run-test262.ts <test262 folder> <work folder> [--strict] <folder or file under test/ ...>
+// usage: tsx run-test262.ts <test262 folder> <work folder> [--strict] <folder or file under test/, or one of our own, ...>
 //
 // Every test runs in Node first, inside a function as a package's file does. A test that Node does not pass that way
 // says nothing about the translation and is left out. Of the others, each is one of:
@@ -26,7 +26,8 @@ const walk = (p: string): string[] => fs.statSync(p).isFile() ? [p] : fs.readdir
 const listOf = (meta: string, key: string): string[] => { const m = new RegExp(`^${key}:\\s*(?:\\[([^\\]]*)\\]|((?:\\n\\s+- .*)+))`, 'm').exec(meta); return m ? (m[1] !== undefined ? m[1].split(',') : m[2].split('\n').map(l => l.replace(/^\s*- /, ''))).map(x => x.trim()).filter(Boolean) : []; };
 const tests: Test[] = [];
 let left = 0;
-for (const w of wanted) for (const p of walk(path.join(suite, 'test', w))) {
+const inSuite = (w: string): string => path.join(suite, 'test', w);
+for (const w of wanted) for (const p of walk(fs.existsSync(inSuite(w)) ? inSuite(w) : path.resolve(w))) {
     if (!p.endsWith('.js') || p.includes('_FIXTURE')) continue;
     const text = fs.readFileSync(p, 'utf8'), meta = /\/\*---([\s\S]*?)---\*\//.exec(text)?.[1].replace(/\r\n?/g, '\n') ?? '', flags = listOf(meta, 'flags');
     const negative = /^negative:\n((?:\s+.*\n?)+)/m.exec(meta)?.[1];
@@ -51,6 +52,7 @@ for (const t of tests) {
 }
 
 fs.rmSync(path.join(work, 'src'), { recursive: true, force: true });
+fs.rmSync(path.join(work, 'results.txt'), { force: true });
 fs.mkdirSync(path.join(work, 'src/bin'), { recursive: true }); fs.mkdirSync(path.join(work, 'js'), { recursive: true });
 const write = (p: string, s: string) => fs.writeFileSync(path.join(work, p), s);
 const why = new Map<string, number>(), api = new API({ cwd: path.join(work, 'js') });
@@ -59,7 +61,7 @@ function translate(files: { name: string, text: string }[], done: (name: string,
     const snapshot: any = api.createSnapshot({ createPrograms: [{ rootFiles: files.map(f => path.join(work, 'js', `${f.name}.js`)), compilerOptions: { target: 99, module: 1, moduleResolution: 100, allowJs: true, checkJs: false, noEmit: true, noResolve: true, noLib: true, types: [], moduleDetection: 3 } }] } as any);
     const program = snapshot.operation.createdPrograms[0];
     for (const f of files) {
-        const t = new JsRustTranspiler(() => undefined);
+        const t = new JsRustTranspiler(() => undefined, true);
         let code: string | undefined, said = '';
         const wrong = program.getSyntacticDiagnostics(path.join(work, 'js', `${f.name}.js`))[0];
         if (wrong) { done(f.name, undefined, `TypeScript cannot read it, ${wrong.text ?? wrong.messageText}`); continue; }
@@ -87,7 +89,6 @@ pub fn all(tests: &'static [(usize, &'static [Run], Run, &'static str, bool)]) {
         let t = std::thread::Builder::new().stack_size(1 << 28).spawn(move || {
             let said = std::panic::catch_unwind(|| {
                 let text = |e: &js::Value| match js::to_string(e) { Ok(s) => s.to_string(), Err(_) => "something that cannot be shown".to_string() };
-                if !whole { js::realm::without(&["Uint8Array"]); } // a helper looks whether the host has it
                 for h in helpers { if let Err(e) = h() { return format!("WRONG: the helper threw {}", text(&e)); } }
                 match (test(), fails) {
                     (Ok(_), "") => "pass".to_string(),

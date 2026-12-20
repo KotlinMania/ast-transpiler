@@ -3,8 +3,9 @@ use crate::object::{Call, Object, Prop};
 use crate::realm::{methods, tagged};
 use crate::value::*;
 
-/// `a ** b`, where JavaScript and C differ: 1 to an infinite power is NaN.
-pub fn pow(a: f64, b: f64) -> f64 { if b.is_nan() || (a.abs() == 1.0 && b.is_infinite()) { f64::NAN } else { a.powf(b) } }
+/// `a ** b`, where JavaScript and C differ: 1 to an infinite power is NaN. The standard leaves the last digit to the
+/// engine; this one is the same on every platform.
+pub fn pow(a: f64, b: f64) -> f64 { if b.is_nan() || (a.abs() == 1.0 && b.is_infinite()) { f64::NAN } else { libm::pow(a, b) } }
 fn one(cx: &Call, f: fn(f64) -> f64) -> Completion { Ok(Value::Number(f(to_number(&cx.arg(0))?))) }
 fn round(n: f64) -> f64 { if !n.is_finite() || n.fract() == 0.0 { return n; } let f = n.floor(); (if n - f >= 0.5 { f + 1.0 } else { f }).copysign(n) }
 fn pick(cx: &Call, first: f64, better: fn(f64, f64) -> bool) -> Completion {

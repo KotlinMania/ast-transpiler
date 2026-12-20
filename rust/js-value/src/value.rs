@@ -128,8 +128,11 @@ pub fn to_primitive(v: &Value, hint: Hint) -> Completion {
         let r = crate::call(&exotic, v, vec![Value::from(name)])?;
         return if r.as_object().is_some() { throw("TypeError", "Cannot convert object to primitive value") } else { Ok(r) };
     }
+    ordinary_to_primitive(v, hint)
+}
+pub fn ordinary_to_primitive(v: &Value, hint: Hint) -> Completion {
     for name in if hint == Hint::String { ["toString", "valueOf"] } else { ["valueOf", "toString"] } {
-        let f = o.get(&key(name), v)?;
+        let f = crate::get(v, name)?;
         if f.is_callable() {
             let r = crate::call(&f, v, vec![])?;
             if r.as_object().is_none() { return Ok(r); }
