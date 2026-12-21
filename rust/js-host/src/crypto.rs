@@ -1,13 +1,15 @@
-//! `crypto`, answered by `ring`: HMAC, and signatures with RSA and with the curves P-256 and P-384.
+//! `crypto`, answered by `ring`: HMAC, signatures with RSA and with the curves P-256 and P-384, PBKDF2 and random bytes.
+//! AES in GCM mode is in `cipher`.
 use crate::buffer::{self, Encoding};
 use crate::key::{read, Curve, Key, Refused};
-use crate::{bytes, class, fail, fill, functions, held, hold, once, stops, wrong};
+use crate::{bytes, cipher, class, fail, fill, functions, held, hold, once, stops, wrong};
 use js_value as js;
 use js::realm::{getter, methods, missing, proto, tagged};
-use js::value::{key, to_number, Value};
+use js::value::{key, number_text, to_number, Value};
 use js::{Call, Completion, Object, Prop};
-use ring::{hmac, rand::SystemRandom, signature::*};
+use ring::{hmac, pbkdf2, rand::{SecureRandom, SystemRandom}, signature::*};
 use std::cell::RefCell;
+use std::num::NonZeroU32;
 
 const BYTES: &str = "ArrayBuffer, Buffer, TypedArray, ";
 const SALT_IS_DIGEST: f64 = -1.0;
@@ -25,7 +27,7 @@ fn data(v: &Value, encoding: &Value) -> Result<Option<Vec<u8>>, Value> { Ok(matc
 
 // ---- keys ------------------------------------------------------------------------------------------------------------
 
-fn kind(k: &Key) -> &'static str { match k { Key::Secret(_) => "secret", Key::Rsa { private: Some(_), .. } | Key::Ec { scalar: Some(_), .. } | Key::Other { private: true, .. } => "private", _ => "public" } }
+pub(crate) fn kind(k: &Key) -> &'static str { match k { Key::Secret(_) => "secret", Key::Rsa { private: Some(_), .. } | Key::Ec { scalar: Some(_), .. } | Key::Other { private: true, .. } => "private", _ => "public" } }
 fn object(k: Key) -> Value { key_object(); hold(match kind(&k) { "secret" => "SecretKeyObject", "private" => "PrivateKeyObject", _ => "PublicKeyObject" }, k) }
 fn own(cx: &Call) -> Result<&Key, Value> { match held::<Key>(&cx.this) { Some(k) => Ok(k), None => js::throw("TypeError", "Illegal invocation") } }
 fn key_object() -> Value {
@@ -211,12 +213,56 @@ fn timing_safe_equal(cx: &Call) -> Completion {
 fn create_secret(cx: &Call) -> Completion {
     match data(&cx.arg(0), &cx.arg(1))? { Some(b) => Ok(object(Key::Secret(b))), None => wrong("\"key\" argument", &format!("an instance of {BYTES}or DataView"), &cx.arg(0)) }
 }
+// ---- PBKDF2 and random bytes ---------------------------------------------------------------------------------------
+
+/// A number as Node's messages show it.
+pub(crate) fn inspected(n: f64) -> String { if n == 0.0 && n.is_sign_negative() { "-0".into() } else { number_text(n) } }
+/// A number as `ERR_OUT_OF_RANGE` shows it: a whole number past 2^32 in groups of three.
+fn out_of_range(n: f64) -> String {
+    let t = inspected(n);
+    if n.fract() != 0.0 || n.abs() <= 4294967296.0 { return t; }
+    let (start, mut grouped, mut i) = (usize::from(t.starts_with('-')), String::new(), t.len());
+    while i >= start + 4 { grouped = format!("_{}{grouped}", &t[i - 3..i]); i -= 3; }
+    format!("{}{grouped}", &t[..i])
+}
+/// A whole number from `least` to 2^31 - 1, checked as Node's `validateInt32` checks it.
+fn int32(v: &Value, name: &str, least: f64) -> Result<u32, Value> {
+    let Value::Number(n) = v else { return wrong(&format!("\"{name}\" argument"), "of type number", v) };
+    let outside = |must: &str| fail("RangeError", "ERR_OUT_OF_RANGE", &format!("The value of \"{name}\" is out of range. It must be {must}. Received {}", out_of_range(*n)));
+    if n.fract() != 0.0 { return outside("an integer"); }
+    if *n < least || *n > 2147483647.0 { return outside(&format!(">= {least} && <= 2147483647")); }
+    Ok(*n as u32)
+}
+fn pbkdf2_sync(cx: &Call) -> Completion {
+    let digest = cx.arg(4);
+    if !matches!(digest, Value::String(_)) { return wrong("\"digest\" argument", "of type string", &digest); }
+    let given = |i: usize, name: &str| match data(&cx.arg(i), &Value::Undefined)? { Some(b) => Ok(b), None => wrong(&format!("\"{name}\" argument"), &format!("of type string or an instance of {BYTES}or DataView"), &cx.arg(i)) };
+    let (password, salt) = (given(0, "password")?, given(1, "salt")?);
+    let (iterations, length) = (int32(&cx.arg(2), "iterations", 1.0)?, int32(&cx.arg(3), "keylen", 0.0)?);
+    let by = match Digest::named(&digest, "digest", "pbkdf2Sync")? { Digest::Sha1 => pbkdf2::PBKDF2_HMAC_SHA1, Digest::Sha256 => pbkdf2::PBKDF2_HMAC_SHA256, Digest::Sha384 => pbkdf2::PBKDF2_HMAC_SHA384, Digest::Sha512 => pbkdf2::PBKDF2_HMAC_SHA512 };
+    if length == 0 { return js::throw("Error", "Deriving bits failed"); }
+    let mut out = vec![0; length as usize];
+    pbkdf2::derive(by, NonZeroU32::new(iterations).expect("at least one, as was checked"), &salt, &password, &mut out);
+    Ok(buffer::make(out))
+}
+fn random_bytes(cx: &Call) -> Completion {
+    let size = cx.arg(0);
+    let Value::Number(n) = size else { return wrong("\"size\" argument", "of type number", &size) };
+    if !(0.0..=2147483647.0).contains(&n) { return fail("RangeError", "ERR_OUT_OF_RANGE", &format!("The value of \"size\" is out of range. It must be >= 0 && <= 2147483647. Received {}", out_of_range(n))); }
+    let then = cx.arg(1);
+    if !then.is_undefined() { if then.is_callable() { missing("crypto.randomBytes with a callback") } return wrong("\"callback\" argument", "of type function", &then); }
+    let mut out = vec![0; n as usize];
+    SystemRandom::new().fill(&mut out).expect("the system gives random bytes");
+    Ok(buffer::make(out))
+}
 pub fn exports() -> Completion {
     Ok(once("crypto", || {
         let o: Object = js::object();
         functions(&o, &[
             ("createHmac", 3, create_hmac), ("createSign", 2, create_sign), ("createVerify", 2, create_verify), ("timingSafeEqual", 2, timing_safe_equal), ("createSecretKey", 2, create_secret),
-            ("createPrivateKey", 1, |cx| Ok(object(wanted(&cx.arg(0), For::CreatePrivate)?))), ("createPublicKey", 1, |cx| Ok(object(wanted(&cx.arg(0), For::CreatePublic)?)))]);
+            ("createPrivateKey", 1, |cx| Ok(object(wanted(&cx.arg(0), For::CreatePrivate)?))), ("createPublicKey", 1, |cx| Ok(object(wanted(&cx.arg(0), For::CreatePublic)?))),
+            ("createCipheriv", 4, |cx| cipher::create(cx, false)), ("createDecipheriv", 4, |cx| cipher::create(cx, true)), ("pbkdf2Sync", 5, pbkdf2_sync), ("randomBytes", 2, random_bytes)]);
+        cipher::classes();
         let constants = js::object().with("RSA_PKCS1_PADDING", Value::Number(PKCS1)).with("RSA_PKCS1_PSS_PADDING", Value::Number(PSS)).with("RSA_PSS_SALTLEN_DIGEST", Value::Number(SALT_IS_DIGEST));
         fill(&constants, "crypto.constants");
         o.put_prop(key("constants"), Prop::plain(Value::Object(constants)));

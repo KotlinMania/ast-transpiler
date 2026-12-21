@@ -3,7 +3,7 @@
 //!
 //! | asked for | answered by |
 //! |---|---|
-//! | `crypto` | `ring`; `pem` and `untrusted` read the keys, `constant_time_eq` compares |
+//! | `crypto` | `ring`; `aes-gcm` for AES in GCM mode; `pem` and `untrusted` read the keys, `constant_time_eq` compares |
 //! | `Buffer` | the bytes of `js-value`, with `base64` |
 //! | `URL` | `url` |
 //! | `path`, `process` | `std` |
@@ -11,6 +11,7 @@
 //! `util.inherits`, `util.format` and the hexadecimal text of bytes have no library behind them and are written here.
 //! Every other name that Node has stops the program and is named, as in `js-value`.
 pub mod buffer;
+mod cipher;
 pub mod crypto;
 mod key;
 mod names;

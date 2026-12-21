@@ -15,7 +15,7 @@ use std::cell::RefCell;
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Encoding { Utf8, Hex, Base64, Base64Url, Latin1, Ascii, Utf16 }
 impl Encoding {
-    fn named(s: &str) -> Option<Encoding> {
+    pub(crate) fn named(s: &str) -> Option<Encoding> {
         Some(match s.to_ascii_lowercase().as_str() {
             "utf8" | "utf-8" => Encoding::Utf8, "hex" => Encoding::Hex, "base64" => Encoding::Base64, "base64url" => Encoding::Base64Url,
             "latin1" | "binary" => Encoding::Latin1, "ascii" => Encoding::Ascii, "ucs2" | "ucs-2" | "utf16le" | "utf-16le" => Encoding::Utf16, _ => return None,

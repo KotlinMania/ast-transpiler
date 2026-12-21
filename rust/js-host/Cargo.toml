@@ -6,6 +6,7 @@ license = "MIT"
 description = "What a JavaScript package asks of its host, answered by libraries that KotlinMania has ports of"
 
 [dependencies]
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes"] }
 base64 = "=0.22.1"
 constant_time_eq = "=0.3.1"
 js-value = { path = "../js-value" }
